@@ -40,6 +40,10 @@
 //        - stale low-liquidity pool rescue: if count < MIN_RING_SIZE and
 //          now_topo >= unlock + STALE_POOL_ESCAPE_TOPOS (~30d), ring_len >= 1
 //          is permitted so funds can never be permanently trapped.
+//        - launch-phase emergency_rescue(destination, amount): owner-only
+//          rescue switch to evacuate funds to a safe wallet during beta.
+//          TRUST DISCLOSURE: this gives the owner custody over pool XEL until
+//          renounce_ownership() is called, after which it is permanently dead.
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
@@ -52,10 +56,11 @@
 //    15  emergency_exit      16  raise_alarm         17  set_fee_bps
 //    18  set_cooldown        19  set_fee_recipient   20  claim_fees
 //    21  propose_owner       22  accept_owner        23  renounce_ownership
-//    24  get_note_pubkey     25  get_unlock_topo     26  get_ring_count
-//    27  is_key_image_spent  28  get_stats           29  get_state
-//    30  get_denominations   31  get_ring_bounds     32  get_cooldown
-//    33  get_owner           34  get_fee_recipient   35  get_version
+//    24  emergency_rescue    25  get_note_pubkey     26  get_unlock_topo
+//    27  get_ring_count      28  is_key_image_spent  29  get_stats
+//    30  get_state           31  get_denominations   32  get_ring_bounds
+//    33  get_cooldown        34  get_owner           35  get_fee_recipient
+//    36  get_version
 // ============================================================================
 
 const VERSION: string = "PrivacyMixer v6.1.0"
@@ -121,6 +126,7 @@ const EV_OWNER_PROPOSED: u64 = 10
 const EV_OWNER_ACCEPTED: u64 = 11
 const EV_OWNERSHIP_RENOUNCED: u64 = 12
 const EV_INSOLVENCY_ALARM: u64 = 13
+const EV_EMERGENCY_RESCUE: u64 = 14
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -604,22 +610,47 @@ entry renounce_ownership() -> u64 {
     return 0
 }
 
-// 24. Read a stored deposit canonical 32-byte public key
+// 24. Launch-phase owner emergency rescue (evacuates funds during beta).
+//     Permanently disabled once renounce_ownership() deletes OWNER_KEY.
+entry emergency_rescue(destination: Address, amount: u64) -> u64 {
+    only_owner()
+    let s: Storage = Storage::new()
+    require(amount > 0, "badamt")
+    let xel: Hash = xel_asset()
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    require(amount <= balance, "insbal")
+
+    let remaining: u64 = balance - amount
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    let surplus: u64 = remaining > pending ? remaining - pending : 0
+    let fees_owed: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
+    let kept_fees: u64 = fees_owed < surplus ? fees_owed : surplus
+    s.store(FEES_OWED_KEY, kept_fees)
+    s.store(PAUSED_KEY, true)
+    s.store(EMODE_KEY, true)
+
+    let ok: bool = transfer(destination, amount, xel)
+    require(ok, "txfail")
+    emit_event(EV_EMERGENCY_RESCUE, [destination.to_string(), amount.to_string(10u32), remaining.to_string(10u32)])
+    return remaining
+}
+
+// 25. Read a stored deposit canonical 32-byte public key
 pub fn get_note_pubkey(denom_idx: u8, index: u64) -> optional<bytes> {
     return Storage::new().load(pk_key(denom_idx, index))
 }
 
-// 25. Read a deposit unlock topoheight
+// 26. Read a deposit unlock topoheight
 pub fn get_unlock_topo(denom_idx: u8, index: u64) -> u64 {
     return Storage::new().load(unlock_key(denom_idx, index)).unwrap_or(0)
 }
 
-// 26. Number of deposits in one denomination pool
+// 27. Number of deposits in one denomination pool
 pub fn get_ring_count(denom_idx: u8) -> u64 {
     return Storage::new().load(count_key(denom_idx)).unwrap_or(0)
 }
 
-// 27. Check whether a canonical 32-byte key image nullifier has been spent
+// 28. Check whether a canonical 32-byte key image nullifier has been spent
 pub fn is_key_image_spent(key_image: bytes) -> bool {
     if (key_image.len() as u64) != 32 {
         return false
@@ -627,7 +658,7 @@ pub fn is_key_image_spent(key_image: bytes) -> bool {
     return Storage::new().load(spent_key(key_image)).unwrap_or(false)
 }
 
-// 28. Aggregate stats
+// 29. Aggregate stats
 pub fn get_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
     let s: Storage = Storage::new()
     let xel: Hash = xel_asset()
@@ -644,28 +675,28 @@ pub fn get_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
     )
 }
 
-// 29. State flags (paused, emergency_mode)
+// 30. State flags (paused, emergency_mode)
 pub fn get_state() -> (bool, bool) {
     let s: Storage = Storage::new()
     return (s.load(PAUSED_KEY).unwrap_or(false), s.load(EMODE_KEY).unwrap_or(false))
 }
 
-// 30. Supported denominations (1 / 10 / 100 / 1000 XEL)
+// 31. Supported denominations (1 / 10 / 100 / 1000 XEL)
 pub fn get_denominations() -> (u64, u64, u64, u64) {
     return (DENOM_0, DENOM_1, DENOM_2, DENOM_3)
 }
 
-// 31. Ring size bounds
+// 32. Ring size bounds
 pub fn get_ring_bounds() -> (u64, u64) {
     return (MIN_RING_SIZE, MAX_RING_SIZE)
 }
 
-// 32. Current uniform cooldown (topoheights)
+// 33. Current uniform cooldown (topoheights)
 pub fn get_cooldown() -> u64 {
     return Storage::new().load(COOLDOWN_KEY).unwrap_or(DEFAULT_COOLDOWN_TOPOS)
 }
 
-// 33. Current owner
+// 34. Current owner
 pub fn get_owner() -> string {
     let owner_opt: optional<Address> = Storage::new().load(OWNER_KEY)
     if owner_opt.is_some() {
@@ -674,7 +705,7 @@ pub fn get_owner() -> string {
     return "renounced"
 }
 
-// 34. Fee recipient
+// 35. Fee recipient
 pub fn get_fee_recipient() -> string {
     let r_opt: optional<Address> = Storage::new().load(FEE_RECIPIENT_KEY)
     if r_opt.is_some() {
@@ -683,7 +714,7 @@ pub fn get_fee_recipient() -> string {
     return "unset"
 }
 
-// 35. Version
+// 36. Version
 pub fn get_version() -> string {
     return VERSION
 }

@@ -33,11 +33,16 @@ RFC 9496 Ristretto255 + Merlin v3 (STROBE-128) prover in
   replacing owner-controlled bounty!), `not_before_topo`, `key_image = x * H`,
   and every ring member `(idx, pk)` inside a Merlin `Transcript`
   (`XVMIX6:RING:V1` / `XVMIX6:STEP:V1`). Self-releases skip the second transfer.
-- **Anti-Deadlock Escape Hatches:**
+- **Anti-Deadlock & Launch-Phase Escape Hatches:**
   - `emergency_exit` waives cooldown and allows `ring_len >= 1` (pro-rata `1e9`).
   - **Stale low-liquidity rescue:** if `count < MIN_RING_SIZE` and
     `now_topo >= unlock + 518400` (~30 days), `ring_len >= 1` is permitted even
     after ownership renunciation.
+  - **`emergency_rescue(destination, amount)` (launch-phase beta guard):**
+    owner-only evacuation that transfers up to `balance` to `destination`,
+    pauses deposits, activates `emode`, and clamps `fees_owed`. **Trust
+    disclosure:** while ownership is held, the owner can withdraw pool XEL;
+    calling `renounce_ownership()` permanently disables `emergency_rescue`.
 - **Real XELIS v1.25.0 VM Pitfalls Caught & Fixed via Live Execution:**
   1. `RistrettoPoint` receiver mutation (`add`/`mul_scalar`) — fixed by storing
      canonical `ki_bytes` and reconstructing `RistrettoPoint::from_bytes(ki_bytes)`

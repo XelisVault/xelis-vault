@@ -69,6 +69,7 @@ MIXER_V6_ENTRY_IDS = {
     "propose_owner": 21,
     "accept_owner": 22,
     "renounce_ownership": 23,
+    "emergency_rescue": 24,
 }
 
 MIXER_ENTRY_IDS = {

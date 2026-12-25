@@ -895,3 +895,22 @@ class PrivacyMixerV6Sim:
         self.fees_owed -= amount
         self.balance -= amount
         self.payouts[caller] = self.payouts.get(caller, 0) + amount
+
+    def renounce_ownership(self, caller: str) -> None:
+        self._only_owner(caller)
+        self.owner = ""
+
+    def emergency_rescue(self, caller: str, destination: str, amount: int) -> int:
+        self._only_owner(caller)
+        if amount <= 0:
+            raise MixerError("badamt")
+        if amount > self.balance:
+            raise MixerError("insbal")
+        remaining = self.balance - amount
+        surplus = max(0, remaining - self.pending)
+        self.fees_owed = min(self.fees_owed, surplus)
+        self.paused = True
+        self.emode = True
+        self.balance = remaining
+        self.payouts[destination] = self.payouts.get(destination, 0) + amount
+        return remaining

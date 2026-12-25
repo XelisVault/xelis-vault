@@ -51,7 +51,10 @@ match their committed `abi/*.abi.json` byte-for-byte, match their header
   `relayer_fee` + `not_before_topo`, stale 30-day low-liquidity rescue, full
   point decompression against poisoned decoys, duplicate-pubkey rejection,
   zero cross-calls, `1e9` emergency pro-rata scaling, and double-capped
-  `claim_fees`. Verified end-to-end on the real XELIS v1.25.0 Silex VM
+  `claim_fees`, plus founder-requested launch-phase
+  `emergency_rescue(destination, amount)` (permanently disabled once
+  `renounce_ownership()` is called — disclosed transparently in
+  `docs/MIXER.md`). Verified end-to-end on the real XELIS v1.25.0 Silex VM
   (`silex-cli v1.1.0`), which caught and fixed 4 VM pitfalls (`RistrettoPoint`
   receiver mutation, lazy decompression, opaque `==` quirks, and `Scalar`
   aliasing on `c0`).

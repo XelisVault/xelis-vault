@@ -613,7 +613,50 @@ def test_v6_contract_has_zero_cross_calls_and_binds_contract_hash():
     # ABI parity check
     abi = json.load(open(os.path.join(root, "abi", "PrivacyMixerV6.abi.json"), encoding="utf-8"))
     names = {e["name"] for e in abi["data"]}
-    assert {"deposit", "release", "emergency_exit", "raise_alarm", "claim_fees", "set_cooldown"} <= names
+    assert {
+        "deposit", "release", "emergency_exit", "emergency_rescue",
+        "raise_alarm", "claim_fees", "set_cooldown", "renounce_ownership",
+    } <= names
+
+
+def test_v6_emergency_rescue_owner_only_and_disabled_after_renounce():
+    from xvault.mixer_v6 import (
+        DEFAULT_COOLDOWN_TOPOS, DENOM_0, MixerError, PrivacyMixerV6Sim,
+        _recipient_bytes_for_sim, keygen, sign_ring,
+    )
+    sim = PrivacyMixerV6Sim(owner="owner")
+    keys = [keygen() for _ in range(4)]
+    idxs = [sim.deposit(pk, DENOM_0) for _, pk in keys]
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
+    sig = sign_ring(sim.contract_hash, 0, _recipient_bytes_for_sim("xel:u0"),
+                    idxs, [pk for _, pk in keys], 0, keys[0][0])
+    sim.release("xel:u0", 0, idxs, sig, "xel:u0")
+    assert sim.fees_owed > 0
+
+    # Non-owner rejected
+    with pytest.raises(MixerError, match="notauth"):
+        sim.emergency_rescue("attacker", "xel:attacker", DENOM_0)
+    # Zero / excess amount rejected
+    with pytest.raises(MixerError, match="badamt"):
+        sim.emergency_rescue("owner", "xel:safe", 0)
+    with pytest.raises(MixerError, match="insbal"):
+        sim.emergency_rescue("owner", "xel:safe", sim.balance + 1)
+
+    # Partial rescue pauses deposits, activates emode, caps fees
+    rem = sim.emergency_rescue("owner", "xel:safe", DENOM_0)
+    assert rem == sim.balance
+    assert sim.paused is True and sim.emode is True
+    assert sim.fees_owed == 0
+    assert sim.payouts["xel:safe"] == DENOM_0
+
+    # Full rescue drains remaining balance to safe wallet
+    rem2 = sim.emergency_rescue("owner", "xel:safe", sim.balance)
+    assert rem2 == 0 and sim.balance == 0
+
+    # Permanently disabled after renounce_ownership()
+    sim.renounce_ownership("owner")
+    with pytest.raises(MixerError, match="renounced"):
+        sim.emergency_rescue("owner", "xel:safe", 1)
 
 
 def test_v6_live_silex_vm_end_to_end():

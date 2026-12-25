@@ -153,6 +153,22 @@
       "outputs": "u64",
       "params": [],
       "type": "entry"
+    },
+    {
+      "entry_id": 24,
+      "name": "emergency_rescue",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "destination",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
     }
   ],
   "internal_types": [],
