@@ -63,7 +63,7 @@
 //    36  get_version
 // ============================================================================
 
-const VERSION: string = "PrivacyMixer v6.1.0"
+const VERSION: string = "PrivacyMixer v6.1.1"
 
 // Fixed denominations (atomic units, 8 decimals): 1 / 10 / 100 / 1000 XEL
 const DENOM_0: u64 = 100000000
@@ -267,7 +267,7 @@ entry deposit(pubkey: bytes) -> u64 {
     s.store(NOTES_ISSUED_KEY, issued + 1)
 
     emit_event(EV_DEPOSIT, [(denom_idx as u64).to_string(10u32), index.to_string(10u32)])
-    return index
+    return 0
 }
 
 // 12. RELEASE — permissionless payout with fixed-base DLEQ linkable ring
@@ -466,7 +466,7 @@ entry release(
     }
 
     emit_event(EV_RELEASE, [(denom_idx as u64).to_string(10u32), payout.to_string(10u32), bounty.to_string(10u32)])
-    return payout
+    return 0
 }
 
 // 13. Pause new deposits only (exits remain open)
@@ -515,7 +515,7 @@ entry raise_alarm() -> u64 {
         emit_event(EV_INSOLVENCY_ALARM, [balance.to_string(10u32), pending.to_string(10u32)])
         return 0
     }
-    return 1
+    return 0
 }
 
 // 17. Set withdrawal fee (capped at 1%)
@@ -632,7 +632,7 @@ entry emergency_rescue(destination: Address, amount: u64) -> u64 {
     let ok: bool = transfer(destination, amount, xel)
     require(ok, "txfail")
     emit_event(EV_EMERGENCY_RESCUE, [destination.to_string(), amount.to_string(10u32), remaining.to_string(10u32)])
-    return remaining
+    return 0
 }
 
 // 25. Read a stored deposit canonical 32-byte public key

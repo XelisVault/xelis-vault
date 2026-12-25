@@ -45,19 +45,21 @@ match their committed `abi/*.abi.json` byte-for-byte, match their header
   in `add_liquidity` by enforcing exact proportional Uniswap-V2 share minting
   `min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))` in `u128` with
   overflow guards, plus `get_contract_caller()` pin setters.
-- **`PrivacyMixerV6.slx` v6.1.0** — supersedes archived V5 with fixed-base
-  DLEQ linkable ring signatures (`k = 4..32`, `1/10/100/1000 XEL`) on native
-  Ristretto255 + Merlin v3 Transcript, uniform cooldown, user-signed
-  `relayer_fee` + `not_before_topo`, stale 30-day low-liquidity rescue, full
-  point decompression against poisoned decoys, duplicate-pubkey rejection,
-  zero cross-calls, `1e9` emergency pro-rata scaling, and double-capped
-  `claim_fees`, plus founder-requested launch-phase
+- **`PrivacyMixerV6.slx` v6.1.1 (LIVE on XELIS Mainnet:
+  `6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8`)** —
+  supersedes archived V5 with fixed-base DLEQ linkable ring signatures
+  (`k = 4..32`, `1/10/100/1000 XEL`) on native Ristretto255 + Merlin v3
+  Transcript, uniform cooldown, user-signed `relayer_fee` + `not_before_topo`,
+  stale 30-day low-liquidity rescue, full point decompression against poisoned
+  decoys, duplicate-pubkey rejection, zero cross-calls, `1e9` emergency pro-rata
+  scaling, double-capped `claim_fees`, plus founder-requested launch-phase
   `emergency_rescue(destination, amount)` (permanently disabled once
   `renounce_ownership()` is called — disclosed transparently in
   `docs/MIXER.md`). Verified end-to-end on the real XELIS v1.25.0 Silex VM
-  (`silex-cli v1.1.0`), which caught and fixed 4 VM pitfalls (`RistrettoPoint`
-  receiver mutation, lazy decompression, opaque `==` quirks, and `Scalar`
-  aliasing on `c0`).
+  (`silex-cli v1.1.0`) and **live on mainnet** (`4/4` seed deposits
+  `exit_code: 0`), catching and fixing **5 VM pitfalls** (`RistrettoPoint`
+  receiver mutation, lazy decompression, opaque `==` quirks, `Scalar` aliasing
+  on `c0`, and non-zero `entry` exit codes reverting transactions).
 - **`StakedOracle.slx` v2.0.0** — bounded committee (`MAX_PROVIDERS = 32`),
   pure stake-weighted median (Sybil split-invariant), mandatory unbonding delay,
   slashing across both active and pending unbonding stake, `ReadOnlyStorage`

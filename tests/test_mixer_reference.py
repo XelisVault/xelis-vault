@@ -617,6 +617,15 @@ def test_v6_contract_has_zero_cross_calls_and_binds_contract_hash():
         "deposit", "release", "emergency_exit", "emergency_rescue",
         "raise_alarm", "claim_fees", "set_cooldown", "renounce_ownership",
     } <= names
+    # XELIS v1.25.0 VM rule: EVERY `entry` MUST return 0 on success (non-zero reverts!)
+    entry_blocks = re.split(r"(?=^entry\s+)", raw, flags=re.MULTILINE)
+    for blk in entry_blocks[1:]:
+        body = blk.split("\n}\n", 1)[0]
+        entry_name = re.match(r"entry\s+(\w+)", body).group(1)
+        returns = re.findall(r"\breturn\s+([^\n;]+)", body)
+        assert returns and all(r.strip() == "0" for r in returns), (
+            f"entry `{entry_name}` has non-zero return(s) {returns} — XELIS VM reverts non-zero exit codes!"
+        )
 
 
 def test_v6_emergency_rescue_owner_only_and_disabled_after_renounce():
@@ -774,7 +783,7 @@ def test_v6_live_silex_vm_end_to_end():
             val_bytes(bob_bytes), val_u64(rfee), val_u64(nbf),
         ]
         ok = run_vm(slx, fix, exe, 12, base, rel_addr)
-        assert ok.returncode == 0 and ok.stdout.strip().splitlines()[-1] == "98700000"
+        assert ok.returncode == 0 and ok.stdout.strip().splitlines()[-1] == "0"
 
         for idx, val, err in [
             (5, val_bytes(alice_bytes), "badproof"),

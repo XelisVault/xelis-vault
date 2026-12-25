@@ -1,10 +1,28 @@
-# PrivacyMixer V6.1 "Ring Dead-Drop" — Design Specification
+# PrivacyMixer V6.1.1 "Ring Dead-Drop" — Design Specification
 
-> **CURRENT ACTIVE CONTRACT:** `contracts/mixer/PrivacyMixerV6.slx` (v6.1.0)
-> **Status:** Internally audited, machine-checked in CI and executed end-to-end
-> on the real XELIS v1.25.0 Silex VM (`silex-cli v1.1.0`), no external audit yet.
+> **CURRENT ACTIVE CONTRACT:** `contracts/mixer/PrivacyMixerV6.slx` (v6.1.1)
+> **Live Mainnet Contract:** `6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8`
+> **Bytecode SHA-256:** `d4a448695ea1e606e93607c0aeae68228712d8686f7f2c7f6c3daf1fa3336853`
+> **Status:** Internally audited, machine-checked in CI, executed end-to-end on
+> the real XELIS v1.25.0 Silex VM (`silex-cli v1.1.0`), and **deployed live on
+> XELIS Mainnet** (`4/4` seed deposits confirmed `exit_code: 0`). No external
+> audit yet.
 > `contracts/mixer/superseded/PrivacyMixerV5.slx` is archived for history and
-> superseded by V6.1.
+> superseded by V6.1.1.
+
+## Live Mainnet Deployment (XELIS v1.25.0)
+
+| Field | Value |
+|---|---|
+| Network | `mainnet` |
+| Contract Hash / Deploy TX | `6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8` |
+| Bytecode SHA-256 | `d4a448695ea1e606e93607c0aeae68228712d8686f7f2c7f6c3daf1fa3336853` |
+| Withdrawal Fee (`fb`) | `30` bps (`0.30%`, hard cap `100` bps / `1.00%`, claimable via `claim_fees` chunk `20`) |
+| Uniform Cooldown (`cd`) | `120` topos (~10 min) |
+| Initial Seed Pool (`1 XEL`, `denom_idx = 0`) | `4` notes confirmed (`exit_code: 0`, `gas = 273,214` / `0.00273 XEL` each) |
+| Relayer Address (dedicated hot wallet) | `xel:6swtk2yq3kg0n4jumuckk35w50yx88dgfj5pmffvyay832r30pqqqyt4zuy` |
+| Relayer Service | `scripts/mixer_relayer.py` (`GET /health`, `GET /pool/<denom_idx>`, `POST /relay`) |
+| Superseded Draft Deploy | `7ab24d0797b9675325edc1112dbe270fddf82dee1d3eeb915cdb4b5a635c791f` (1 XEL rescued via `emergency_rescue`, TX `45967ee1...`) |
 
 PrivacyMixer V6.1 replaces V5's hash-only bearer commitment (which allowed an
 archive node to link depositor and recipient once `release()` revealed the
@@ -55,11 +73,17 @@ RFC 9496 Ristretto255 + Merlin v3 (STROBE-128) prover in
   4. `Scalar` aliasing (`let c = c0_sc; c = ...` mutated `c0_sc`, turning
      `c == c0_sc` into a tautology) — fixed by snapshotting immutable
      `let c0_canon: bytes = c.to_bytes()` **before** the loop.
-- **Measured Real VM Gas Costs (`silex-cli v1.1.0`, pre-`c0_canon` benchmark):**
-  - `deposit`: `298,276` gas (`0.00298 XEL`)
-  - `release (k = 4, self / relayer)`: `2,999,739` / `3,035,423` gas (`0.03000` / `0.03035 XEL`)
-  - `release (k = 16, self)`: `11,219,295` gas (`0.11219 XEL`, `2.24%` of 5 XEL TX cap)
-  - `release (k = 32, self)`: `22,178,703` gas (`0.22179 XEL`, `4.44%` of 5 XEL TX cap)
+  5. **Non-zero `entry` exit code revert (caught on live mainnet v6.1.0!):**
+     XELIS v1.25.0 treats ANY non-zero `u64` returned by an `entry` as a
+     failed transaction (`exit_code != 0`, `refund_deposits`, full state
+     rollback). Fixed in **v6.1.1**: every `entry` (`deposit`, `release`,
+     `raise_alarm`, `emergency_rescue`) strictly returns `0` and reports
+     details via `emit_event(...)`.
+- **Measured Gas Costs:**
+  - `deposit` (live mainnet `v6.1.1`): **`273,214` gas (`0.00273 XEL`)**
+  - `release (k = 4, self / relayer)` (`silex-cli v1.1.0`): `2,999,739` / `3,035,423` gas (`0.03000` / `0.03035 XEL`)
+  - `release (k = 16, self)` (`silex-cli v1.1.0`): `11,219,295` gas (`0.11219 XEL`, `2.24%` of 5 XEL TX cap)
+  - `release (k = 32, self)` (`silex-cli v1.1.0`): `22,178,703` gas (`0.22179 XEL`, `4.44%` of 5 XEL TX cap)
 - **Honest Limits:**
   - Unlinkability holds within the chosen ring (`k = 4..32`) under DDH + ROM,
     even against an archive node.
