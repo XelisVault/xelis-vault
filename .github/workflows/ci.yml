@@ -10,7 +10,7 @@
 #                 numbering, and the mixer keeps ZERO inter-contract calls
 #   tests       : pytest functional suite (sanity placeholder included so the
 #                 job is never empty)
-#   structure   : repo layout, no legacy imports, no secrets, no blobs
+#   structure   : repo layout (8 active families), no legacy imports, no secrets, no blobs
 # ============================================================================
 name: strict-ci
 
@@ -94,9 +94,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependencies (SDK incl. blake3)
+      - name: Install test dependencies (SDK incl. blake3 + cryptography)
         run: |
-          python -m pip install --disable-pip-version-check pytest
+          python -m pip install --disable-pip-version-check pytest cryptography
           python -m pip install --disable-pip-version-check ./sdk/xvault
       - name: Run pytest on tests/
         run: python -m pytest tests -v

@@ -1,0 +1,612 @@
+// ============================================================================
+// PrivacyMixer V6 "Ring Dead-Drop" — XelisVault Protocol
+// ============================================================================
+// Single, self-contained privacy pool for native XEL powered by XELIS v1.25.0
+// native Ristretto255 primitives (RistrettoPoint, Scalar, Transcript).
+// ZERO inter-contract calls. ZERO trusted setup. ZERO external SNARK circuits.
+// ZERO trusted relayers.
+//
+// ----------------------------------------------------------------------------
+// CRYPTOGRAPHIC DESIGN — Fixed-Base DLEQ Linkable Ring Signature (dead-drop)
+// ----------------------------------------------------------------------------
+// Generators (from XELIS v1.25.0 PedersenGens::default()):
+//   G = RistrettoPoint::G  (base point)
+//   H = RistrettoPoint::H  (independent nothing-up-my-sleeve generator,
+//                           unknown log_G(H) — SHA3-512 mapped to Ristretto)
+//
+// 1. deposit(pubkey: RistrettoPoint, delay: u64):
+//    * Depositor picks fresh CSPRNG scalar x and sends P = x * G ONLY.
+//      No Address, no secret, no recipient ever appears on-chain (R11).
+//    * Attached XEL deposit must EXACTLY equal one denomination
+//      (10 / 100 / 1000 XEL).
+//    * Stored in a per-denomination array (d:<denom>:p:<index>) with its
+//      unlock topoheight = current_topo + delay.
+//
+// 2. release(denom_idx, ring_indices, key_image, c0, responses, recipient):
+//    * Permissionless (anyone with gas — bots, friends, burner wallet).
+//    * Depositor computes key_image I = x * H (unique per secret x; unlinkable
+//      to P = x * G under DDH on prime-order Ristretto255).
+//    * Proves knowledge of ONE secret x_j among k distinct unlocked deposits
+//      [P_0, ..., P_{k-1}] of the same denomination such that:
+//        P_j = x_j * G   AND   I = x_j * H
+//      bound to recipient, denom_idx, and ring_indices inside a Merlin
+//      Transcript ("XVMIX6:RING:").
+//    * Verification loop for j = 0 .. k-1:
+//        L_j = s_j * G + c_j * P_j
+//        R_j = s_j * H + c_j * I
+//        c_{j+1} = Transcript("XVMIX6:STEP:", L_j, R_j).challenge_scalar("c")
+//      Accept iff c_k == c_0.
+//    * Front-running is impossible: recipient is bound in the Transcript.
+//    * Double-spend is impossible: key_image is stored as spent nullifier.
+//
+// SECURITY MODEL (honest bounds):
+//   * Anonymity set per hop is k (default 4..16 distinct unlocked notes of
+//     the same denomination). Even an archive node cannot determine which
+//     ring member originated the payout (DDH + ROM).
+//   * Unlinkability fails ONLY if the user reuses the same secret x across
+//     deposits (never do — client always uses fresh CSPRNG x) or funds the
+//     recipient directly from the depositor wallet.
+//   * Owner can NEVER move user funds and can NEVER block releases.
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor         1   only_owner          2   denom_amount
+//    3   denom_of_amount     4   pk_key              5   unlock_key
+//    6   count_key           7   spent_key           8   solvency_guard
+//    9   xel_asset           10  deposit             11  release
+//    12  pause               13  unpause             14  emergency_exit
+//    15  raise_alarm         16  set_fee_bps         17  set_bounty
+//    18  set_fee_recipient   19  claim_fees          20  propose_owner
+//    21  accept_owner        22  renounce_ownership  23  get_note_pubkey
+//    24  get_unlock_topo     25  get_ring_count      26  is_key_image_spent
+//    27  get_stats           28  get_state           29  get_denominations
+//    30  get_ring_bounds     31  get_delay_bounds    32  get_owner
+//    33  get_fee_recipient   34  get_version
+// ============================================================================
+
+const VERSION: string = "PrivacyMixer v6.0.0"
+
+// Fixed denominations (atomic units, 8 decimals): 10 / 100 / 1000 XEL
+const DENOM_0: u64 = 1000000000
+const DENOM_1: u64 = 10000000000
+const DENOM_2: u64 = 100000000000
+
+// Ring bounds (gas-contained; static loop bound = MAX_RING_SIZE)
+const MIN_RING_SIZE: u64 = 4
+const MAX_RING_SIZE: u64 = 16
+
+// Dead-drop delay window (topoheights; ~5s each)
+const MIN_DELAY_TOPO: u64 = 720
+const MAX_DELAY_TOPO: u64 = 51840
+
+// Fees & bounty
+const DEFAULT_FEE_BPS: u64 = 30
+const MAX_FEE_BPS: u64 = 100
+const DEFAULT_BOUNTY: u64 = 5000000
+const MAX_BOUNTY: u64 = 50000000
+const EMODE_SCALE: u128 = 1000000000u128
+
+// Storage keys
+const OWNER_KEY: string = "own"
+const NOMINEE_KEY: string = "nom"
+const PAUSED_KEY: string = "pz"
+const EMODE_KEY: string = "em"
+const FEE_BPS_KEY: string = "fb"
+const FEES_OWED_KEY: string = "fo"
+const FEE_RECIPIENT_KEY: string = "frc"
+const BOUNTY_KEY: string = "bty"
+const XEL_ASSET_KEY: string = "xa"
+const PENDING_KEY: string = "pd"
+const TOTAL_DEPOSITED_KEY: string = "td"
+const TOTAL_RELEASED_KEY: string = "tr"
+const BOUNTY_PAID_KEY: string = "bp"
+const NOTES_ISSUED_KEY: string = "ni"
+const NOTES_SPENT_KEY: string = "ns"
+
+const PK_PREFIX: string = "pk:"
+const UNLOCK_PREFIX: string = "u:"
+const COUNT_PREFIX: string = "cnt:"
+const SPENT_PREFIX: string = "ki:"
+
+// Event IDs
+const EV_DEPOSIT: u64 = 1
+const EV_RELEASE: u64 = 2
+const EV_PAUSED: u64 = 3
+const EV_UNPAUSED: u64 = 4
+const EV_EMERGENCY_EXIT: u64 = 5
+const EV_FEE_SET: u64 = 6
+const EV_BOUNTY_SET: u64 = 7
+const EV_FEE_RECIPIENT_SET: u64 = 8
+const EV_FEES_CLAIMED: u64 = 9
+const EV_OWNER_PROPOSED: u64 = 10
+const EV_OWNER_ACCEPTED: u64 = 11
+const EV_OWNERSHIP_RENOUNCED: u64 = 12
+const EV_INSOLVENCY_ALARM: u64 = 13
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let deployer: Address = Transaction::current().unwrap().source()
+    s.store(OWNER_KEY, deployer)
+    s.store(FEE_RECIPIENT_KEY, deployer)
+    s.store(XEL_ASSET_KEY, get_xelis_asset())
+    s.store(PAUSED_KEY, false)
+    s.store(EMODE_KEY, false)
+    s.store(FEE_BPS_KEY, DEFAULT_FEE_BPS)
+    s.store(FEES_OWED_KEY, 0u64)
+    s.store(BOUNTY_KEY, DEFAULT_BOUNTY)
+    s.store(PENDING_KEY, 0u64)
+    s.store(TOTAL_DEPOSITED_KEY, 0u64)
+    s.store(TOTAL_RELEASED_KEY, 0u64)
+    s.store(BOUNTY_PAID_KEY, 0u64)
+    s.store(NOTES_ISSUED_KEY, 0u64)
+    s.store(NOTES_SPENT_KEY, 0u64)
+    s.store("cnt:0", 0u64)
+    s.store("cnt:1", 0u64)
+    s.store("cnt:2", 0u64)
+    return 0
+}
+
+// 1. Owner guard
+fn only_owner() {
+    let s: Storage = Storage::new()
+    let owner_opt: optional<Address> = s.load(OWNER_KEY)
+    require(owner_opt.is_some(), "renounced")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = owner_opt.expect("guarded")
+    let caller: Address = caller_opt.expect("guarded")
+    require(caller == owner, "notauth")
+}
+
+// 2. Denomination index -> exact atomic XEL amount
+fn denom_amount(denom_idx: u8) -> u64 {
+    if denom_idx == 0u8 { return DENOM_0 }
+    if denom_idx == 1u8 { return DENOM_1 }
+    if denom_idx == 2u8 { return DENOM_2 }
+    return 0u64
+}
+
+// 3. Exact atomic XEL amount -> denomination index (or 255 if invalid)
+fn denom_of_amount(amount: u64) -> u8 {
+    if amount == DENOM_0 { return 0u8 }
+    if amount == DENOM_1 { return 1u8 }
+    if amount == DENOM_2 { return 2u8 }
+    return 255u8
+}
+
+// 4. Key for stored deposit public key
+fn pk_key(denom_idx: u8, index: u64) -> string {
+    return PK_PREFIX + (denom_idx as u64).to_string(10u32) + ":" + index.to_string(10u32)
+}
+
+// 5. Key for stored unlock topoheight
+fn unlock_key(denom_idx: u8, index: u64) -> string {
+    return UNLOCK_PREFIX + (denom_idx as u64).to_string(10u32) + ":" + index.to_string(10u32)
+}
+
+// 6. Key for per-denomination deposit count
+fn count_key(denom_idx: u8) -> string {
+    return COUNT_PREFIX + (denom_idx as u64).to_string(10u32)
+}
+
+// 7. Key for spent key-image nullifier (scoped globally — prime-order point)
+fn spent_key(key_image: RistrettoPoint) -> string {
+    return SPENT_PREFIX + Hash::blake3(key_image.to_bytes()).to_hex()
+}
+
+// 8. Solvency guard (I2)
+fn solvency_guard() {
+    let s: Storage = Storage::new()
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    require(balance >= pending, "insolvent")
+}
+
+// 9. Cached native asset
+fn xel_asset() -> Hash {
+    return Storage::new().load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+}
+
+// 10. DEPOSIT — commit a fresh one-time Ristretto255 public key P = x * G.
+//     NO Address, NO secret, NO recipient ever enters this entry (R11).
+entry deposit(pubkey: RistrettoPoint, delay: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(s.load(EMODE_KEY).unwrap_or(false) == false, "emode")
+    require(!pubkey.is_identity(), "badpk")
+
+    let xel: Hash = xel_asset()
+    let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    let denom_idx: u8 = denom_of_amount(dep)
+    require(denom_idx < 3u8, "baddenom")
+
+    require(delay >= MIN_DELAY_TOPO, "toosoon")
+    require(delay <= MAX_DELAY_TOPO, "toolate")
+
+    solvency_guard()
+
+    let ckey: string = count_key(denom_idx)
+    let index: u64 = s.load(ckey).unwrap_or(0)
+    let unlock_topo: u64 = get_current_topoheight() + delay
+
+    s.store(pk_key(denom_idx, index), pubkey)
+    s.store(unlock_key(denom_idx, index), unlock_topo)
+    s.store(ckey, index + 1)
+
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    s.store(PENDING_KEY, pending + dep)
+    let total_dep: u64 = s.load(TOTAL_DEPOSITED_KEY).unwrap_or(0)
+    s.store(TOTAL_DEPOSITED_KEY, total_dep + dep)
+    let issued: u64 = s.load(NOTES_ISSUED_KEY).unwrap_or(0)
+    s.store(NOTES_ISSUED_KEY, issued + 1)
+
+    emit_event(EV_DEPOSIT, [(denom_idx as u64).to_string(10u32), index.to_string(10u32), delay.to_string(10u32)])
+    return index
+}
+
+// 11. RELEASE — permissionless dead-drop payout with DLEQ linkable ring
+//     signature verification on Ristretto255. Exits are NEVER blockable.
+entry release(
+    denom_idx: u8,
+    ring_indices: u64[],
+    key_image: RistrettoPoint,
+    c0: Scalar,
+    responses: Scalar[],
+    recipient: Address
+) -> u64 {
+    let s: Storage = Storage::new()
+    let amount: u64 = denom_amount(denom_idx)
+    require(amount > 0u64, "baddenom")
+    require(!key_image.is_identity(), "badki")
+
+    let ring_len: u64 = ring_indices.len() as u64
+    require(ring_len >= MIN_RING_SIZE, "ringlow")
+    require(ring_len <= MAX_RING_SIZE, "ringhigh")
+    require((responses.len() as u64) == ring_len, "badresp")
+
+    let skey: string = spent_key(key_image)
+    require(s.load(skey).unwrap_or(false) == false, "spent")
+
+    let count: u64 = s.load(count_key(denom_idx)).unwrap_or(0)
+    let now_topo: u64 = get_current_topoheight()
+
+    // Use transient MemoryStorage to enforce distinct ring indices in O(k)
+    let seen: MemoryStorage = MemoryStorage::new(false)
+    let ring_pks: RistrettoPoint[] = []
+
+    // Bind contract hash, domain, denomination, recipient, key_image, and ring membership
+    let t: Transcript = Transcript::new(b"XVMIX6:RING:V1")
+    t.append_message(b"contract", get_contract_hash().to_bytes())
+    t.append_message(b"denom", (denom_idx as u64).to_string(10u32).to_bytes())
+    t.append_message(b"rcpt", recipient.to_bytes())
+    t.append_point(b"ki", key_image)
+
+    for i: u64 = 0; i < MAX_RING_SIZE; i += 1 {
+        if i < ring_len {
+            let idx: u64 = ring_indices[i as u32]
+            require(idx < count, "badindex")
+            require(!seen.has(idx), "dupring")
+            seen.store(idx, true)
+
+            let u_opt: optional<u64> = s.load(unlock_key(denom_idx, idx))
+            let has_u: bool = u_opt.is_some()
+            require(has_u, "nodelay")
+            let unlock: u64 = u_opt.expect("guarded")
+            require(now_topo >= unlock, "locked")
+
+            let pk_opt: optional<RistrettoPoint> = s.load(pk_key(denom_idx, idx))
+            require(pk_opt.is_some(), "nopk")
+            let pk: RistrettoPoint = pk_opt.expect("guarded")
+            require(!pk.is_identity(), "badpk")
+
+            ring_pks.push(pk)
+            t.append_message(b"idx", idx.to_string(10u32).to_bytes())
+            t.append_point(b"pk", pk)
+        }
+    }
+
+    // Challenge prefix anchored over the full ring + recipient + key_image
+    let prefix_bytes: bytes = t.challenge_bytes(b"prefix", 32u32)
+
+    // Fixed-base DLEQ ring verification:
+    //   L_i = s_i * G + c_i * P_i
+    //   R_i = s_i * H + c_i * I
+    //   c_{i+1} = H_s("XVMIX6:STEP" || prefix || L_i || R_i)
+    let c: Scalar = c0
+    for j: u64 = 0; j < MAX_RING_SIZE; j += 1 {
+        if j < ring_len {
+            let sj: Scalar = responses[j as u32]
+            let pj: RistrettoPoint = ring_pks[j as u32]
+            let lj: RistrettoPoint = sj.mul_base().add(pj.mul_scalar(c))
+            let rj: RistrettoPoint = RistrettoPoint::H.mul_scalar(sj).add(key_image.mul_scalar(c))
+
+            let step: Transcript = Transcript::new(b"XVMIX6:STEP:V1")
+            step.append_message(b"pfx", prefix_bytes)
+            step.append_point(b"L", lj)
+            step.append_point(b"R", rj)
+            c = step.challenge_scalar(b"c")
+        }
+    }
+    require(c == c0, "badproof")
+
+    // Consume key image nullifier (state first, transfers last)
+    s.store(skey, true)
+
+    let emode: bool = s.load(EMODE_KEY).unwrap_or(false)
+    let xel: Hash = xel_asset()
+    let share: u64 = 0
+
+    if emode {
+        let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+        let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+        let ratio: u128 = 0u128
+        if pending > 0 {
+            ratio = (balance as u128) * EMODE_SCALE / (pending as u128)
+        }
+        if ratio > EMODE_SCALE {
+            ratio = EMODE_SCALE
+        }
+        share = ((amount as u128) * ratio / EMODE_SCALE) as u64
+    } else {
+        solvency_guard()
+        let fee_bps: u64 = s.load(FEE_BPS_KEY).unwrap_or(DEFAULT_FEE_BPS)
+        let fee: u64 = amount * fee_bps / 10000
+        share = amount - fee
+        if fee > 0 {
+            let fees_owed: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
+            s.store(FEES_OWED_KEY, fees_owed + fee)
+        }
+    }
+
+    let bounty_cfg: u64 = s.load(BOUNTY_KEY).unwrap_or(DEFAULT_BOUNTY)
+    let bounty: u64 = bounty_cfg < share ? bounty_cfg : share
+    let payout: u64 = share - bounty
+
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    require(pending >= amount, "accerr")
+    s.store(PENDING_KEY, pending - amount)
+    let total_rel: u64 = s.load(TOTAL_RELEASED_KEY).unwrap_or(0)
+    s.store(TOTAL_RELEASED_KEY, total_rel + payout)
+    if bounty > 0 {
+        let bp: u64 = s.load(BOUNTY_PAID_KEY).unwrap_or(0)
+        s.store(BOUNTY_PAID_KEY, bp + bounty)
+    }
+    let spent_cnt: u64 = s.load(NOTES_SPENT_KEY).unwrap_or(0)
+    s.store(NOTES_SPENT_KEY, spent_cnt + 1)
+
+    if payout > 0 {
+        let ok: bool = transfer(recipient, payout, xel)
+        require(ok, "txfail")
+    }
+    if bounty > 0 {
+        let caller_opt: optional<Address> = get_caller()
+        require(caller_opt.is_some(), "walletonly")
+        let caller: Address = caller_opt.expect("guarded")
+        let ok_b: bool = transfer(caller, bounty, xel)
+        require(ok_b, "txfail")
+    }
+
+    emit_event(EV_RELEASE, [(denom_idx as u64).to_string(10u32), payout.to_string(10u32)])
+    return payout
+}
+
+// 12. Pause new deposits only (exits remain open)
+entry pause() -> u64 {
+    only_owner()
+    Storage::new().store(PAUSED_KEY, true)
+    emit_event(EV_PAUSED, ["owner"])
+    return 0
+}
+
+// 13. Unpause deposits
+entry unpause() -> u64 {
+    only_owner()
+    Storage::new().store(PAUSED_KEY, false)
+    emit_event(EV_UNPAUSED, ["owner"])
+    return 0
+}
+
+// 14. Irreversible emergency exit (pro-rata exits, depositors first)
+entry emergency_exit() -> u64 {
+    only_owner()
+    let s: Storage = Storage::new()
+    require(s.load(EMODE_KEY).unwrap_or(false) == false, "already")
+    let xel: Hash = xel_asset()
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    let fees_owed: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
+    let surplus: u64 = balance > pending ? balance - pending : 0
+    let kept_fees: u64 = fees_owed < surplus ? fees_owed : surplus
+    s.store(FEES_OWED_KEY, kept_fees)
+    s.store(EMODE_KEY, true)
+    s.store(PAUSED_KEY, false)
+    emit_event(EV_EMERGENCY_EXIT, [balance.to_string(10u32), pending.to_string(10u32), kept_fees.to_string(10u32)])
+    return 0
+}
+
+// 15. Permissionless insolvency circuit breaker
+entry raise_alarm() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = xel_asset()
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    if balance < pending {
+        s.store(PAUSED_KEY, true)
+        emit_event(EV_INSOLVENCY_ALARM, [balance.to_string(10u32), pending.to_string(10u32)])
+        return 0
+    }
+    return 1
+}
+
+// 16. Set withdrawal fee (capped at 1%)
+entry set_fee_bps(bps: u64) -> u64 {
+    only_owner()
+    let s: Storage = Storage::new()
+    require(s.load(EMODE_KEY).unwrap_or(false) == false, "emode")
+    require(bps <= MAX_FEE_BPS, "toohigh")
+    s.store(FEE_BPS_KEY, bps)
+    emit_event(EV_FEE_SET, [bps.to_string(10u32)])
+    return 0
+}
+
+// 17. Set release bounty (capped at 0.5 XEL)
+entry set_bounty(bounty: u64) -> u64 {
+    only_owner()
+    require(bounty <= MAX_BOUNTY, "toohigh")
+    Storage::new().store(BOUNTY_KEY, bounty)
+    emit_event(EV_BOUNTY_SET, [bounty.to_string(10u32)])
+    return 0
+}
+
+// 18. Set fee recipient (survives renunciation)
+entry set_fee_recipient(recipient: Address) -> u64 {
+    only_owner()
+    let s: Storage = Storage::new()
+    require(s.load(EMODE_KEY).unwrap_or(false) == false, "emode")
+    s.store(FEE_RECIPIENT_KEY, recipient)
+    emit_event(EV_FEE_RECIPIENT_SET, [recipient.to_string()])
+    return 0
+}
+
+// 19. Claim accumulated fees (double-capped: accrued & surplus above pending)
+entry claim_fees(amount: u64) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let recipient_opt: optional<Address> = s.load(FEE_RECIPIENT_KEY)
+    require(recipient_opt.is_some(), "nofrc")
+    let recipient: Address = recipient_opt.expect("guarded")
+    require(caller == recipient, "notauth")
+    require(amount > 0, "badamt")
+    let fees_owed: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
+    require(amount <= fees_owed, "badamt")
+    let xel: Hash = xel_asset()
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let pending: u64 = s.load(PENDING_KEY).unwrap_or(0)
+    let available: u64 = balance > pending ? balance - pending : 0
+    require(amount <= available, "notavail")
+    s.store(FEES_OWED_KEY, fees_owed - amount)
+    let ok: bool = transfer(caller, amount, xel)
+    require(ok, "txfail")
+    emit_event(EV_FEES_CLAIMED, [amount.to_string(10u32)])
+    return 0
+}
+
+// 20. Propose new owner (two-step)
+entry propose_owner(nominee: Address) -> u64 {
+    only_owner()
+    Storage::new().store(NOMINEE_KEY, nominee)
+    emit_event(EV_OWNER_PROPOSED, [nominee.to_string()])
+    return 0
+}
+
+// 21. Accept ownership
+entry accept_owner() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let nominee_opt: optional<Address> = s.load(NOMINEE_KEY)
+    require(nominee_opt.is_some(), "nonominee")
+    let nominee: Address = nominee_opt.expect("guarded")
+    require(caller == nominee, "notauth")
+    s.store(OWNER_KEY, nominee)
+    s.delete(NOMINEE_KEY)
+    emit_event(EV_OWNER_ACCEPTED, [nominee.to_string()])
+    return 0
+}
+
+// 22. Permanently renounce ownership
+entry renounce_ownership() -> u64 {
+    only_owner()
+    let s: Storage = Storage::new()
+    s.delete(OWNER_KEY)
+    s.delete(NOMINEE_KEY)
+    emit_event(EV_OWNERSHIP_RENOUNCED, ["final"])
+    return 0
+}
+
+// 23. Read a stored deposit public key
+pub fn get_note_pubkey(denom_idx: u8, index: u64) -> optional<RistrettoPoint> {
+    return Storage::new().load(pk_key(denom_idx, index))
+}
+
+// 24. Read a deposit unlock topoheight
+pub fn get_unlock_topo(denom_idx: u8, index: u64) -> u64 {
+    return Storage::new().load(unlock_key(denom_idx, index)).unwrap_or(0)
+}
+
+// 25. Number of deposits in one denomination pool
+pub fn get_ring_count(denom_idx: u8) -> u64 {
+    return Storage::new().load(count_key(denom_idx)).unwrap_or(0)
+}
+
+// 26. Check whether a key image nullifier has been spent
+pub fn is_key_image_spent(key_image: RistrettoPoint) -> bool {
+    return Storage::new().load(spent_key(key_image)).unwrap_or(false)
+}
+
+// 27. Aggregate stats
+pub fn get_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    let s: Storage = Storage::new()
+    let xel: Hash = xel_asset()
+    return (
+        s.load(NOTES_ISSUED_KEY).unwrap_or(0),
+        s.load(NOTES_SPENT_KEY).unwrap_or(0),
+        s.load(PENDING_KEY).unwrap_or(0),
+        get_balance_for_asset(xel).unwrap_or(0),
+        s.load(FEES_OWED_KEY).unwrap_or(0),
+        s.load(FEE_BPS_KEY).unwrap_or(DEFAULT_FEE_BPS),
+        s.load(BOUNTY_KEY).unwrap_or(DEFAULT_BOUNTY),
+        s.load(TOTAL_DEPOSITED_KEY).unwrap_or(0),
+        s.load(TOTAL_RELEASED_KEY).unwrap_or(0)
+    )
+}
+
+// 28. State flags (paused, emergency_mode)
+pub fn get_state() -> (bool, bool) {
+    let s: Storage = Storage::new()
+    return (s.load(PAUSED_KEY).unwrap_or(false), s.load(EMODE_KEY).unwrap_or(false))
+}
+
+// 29. Supported denominations
+pub fn get_denominations() -> (u64, u64, u64) {
+    return (DENOM_0, DENOM_1, DENOM_2)
+}
+
+// 30. Ring size bounds
+pub fn get_ring_bounds() -> (u64, u64) {
+    return (MIN_RING_SIZE, MAX_RING_SIZE)
+}
+
+// 31. Dead-drop delay bounds
+pub fn get_delay_bounds() -> (u64, u64) {
+    return (MIN_DELAY_TOPO, MAX_DELAY_TOPO)
+}
+
+// 32. Current owner
+pub fn get_owner() -> string {
+    let owner_opt: optional<Address> = Storage::new().load(OWNER_KEY)
+    if owner_opt.is_some() {
+        return owner_opt.expect("guarded").to_string()
+    }
+    return "renounced"
+}
+
+// 33. Fee recipient
+pub fn get_fee_recipient() -> string {
+    let r_opt: optional<Address> = Storage::new().load(FEE_RECIPIENT_KEY)
+    if r_opt.is_some() {
+        return r_opt.expect("guarded").to_string()
+    }
+    return "unset"
+}
+
+// 34. Version
+pub fn get_version() -> string {
+    return VERSION
+}

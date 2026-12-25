@@ -1,0 +1,108 @@
+{
+  "data": [
+    {
+      "entry_id": 6,
+      "name": "register_identity",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "identity_pk",
+          "type": "Hash"
+        },
+        {
+          "name": "signed_prekey",
+          "type": "Hash"
+        },
+        {
+          "name": "prekey_sig",
+          "type": "bytes"
+        },
+        {
+          "name": "wallet_sig",
+          "type": "Signature"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 7,
+      "name": "rotate_prekey",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "new_prekey",
+          "type": "Hash"
+        },
+        {
+          "name": "new_prekey_sig",
+          "type": "bytes"
+        },
+        {
+          "name": "wallet_sig",
+          "type": "Signature"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 8,
+      "name": "revoke_identity",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "post_sealed",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "mailbox_id",
+          "type": "Hash"
+        },
+        {
+          "name": "ciphertext",
+          "type": "bytes"
+        },
+        {
+          "name": "ttl_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 10,
+      "name": "set_paused",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "propose_admin",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "nominee",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "accept_admin",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

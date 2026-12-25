@@ -1,0 +1,157 @@
+{
+  "data": [
+    {
+      "entry_id": 8,
+      "name": "stake",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "lock_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "unstake",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 10,
+      "name": "propose",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "target",
+          "type": "Hash"
+        },
+        {
+          "name": "chunk_id",
+          "type": "u16"
+        },
+        {
+          "name": "description",
+          "type": "string"
+        },
+        {
+          "name": "delay_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "vote",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pid",
+          "type": "u64"
+        },
+        {
+          "name": "support",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "queue_proposal",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "execute_proposal",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "cancel_proposal",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "propose_guardian_op",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "op_type",
+          "type": "u8"
+        },
+        {
+          "name": "target_addr",
+          "type": "Address"
+        },
+        {
+          "name": "value",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 16,
+      "name": "confirm_guardian_op",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 17,
+      "name": "execute_guardian_op",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
+      "name": "set_vlt_asset",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

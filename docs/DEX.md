@@ -1,7 +1,16 @@
 # LaunchDEX — Design Specification
 
-> contracts/dex/LaunchDEX.slx · v1.4.1 · the AMM for VaultLaunch-graduated
+> contracts/dex/LaunchDEX.slx · v2.0.0 · the AMM for VaultLaunch-graduated
 > tokens AND CommunityLaunch-graduated coins, with a PERMANENT FLOOR
+
+**v2.0.0 — proportional LP minting (X14) + `get_contract_caller()` pinning.**
+Critical economic fix: `add_liquidity` now mints proportional Uniswap-V2 LP
+shares `min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))` instead of
+1:1 `xel_eff`, eliminating the `buy → add → remove → sell` extraction
+loop (verified at both `fee = 0` and `fee = 30 bps`). Also appends
+`set_factory_contract` (chunk 34) and `set_launchpad_contract` (chunk 35)
+to cryptographically authenticate cross-contract calls via XELIS v1.25.0
+`get_contract_caller()`.
 
 LaunchDEX is the migration target of VaultLaunch: one XEL-quote pool per
 asset, constant-product pricing, and a **two-tier liquidity model**:

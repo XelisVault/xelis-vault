@@ -1,0 +1,198 @@
+{
+  "data": [
+    {
+      "entry_id": 7,
+      "name": "register_provider",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 8,
+      "name": "add_stake",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "request_unstake",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 10,
+      "name": "withdraw_unstake",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "add_feed",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "min_price",
+          "type": "u64"
+        },
+        {
+          "name": "max_price",
+          "type": "u64"
+        },
+        {
+          "name": "max_stale_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "set_feed_paused",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        },
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "reset_feed_cb",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "submit_price",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        },
+        {
+          "name": "price",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "aggregate_feed",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        },
+        {
+          "name": "cycle",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 16,
+      "name": "claim_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 17,
+      "name": "set_params",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "min_stake",
+          "type": "u64"
+        },
+        {
+          "name": "unbond_topos",
+          "type": "u64"
+        },
+        {
+          "name": "min_providers",
+          "type": "u64"
+        },
+        {
+          "name": "max_dev_bps",
+          "type": "u64"
+        },
+        {
+          "name": "cb_bps",
+          "type": "u64"
+        },
+        {
+          "name": "slash_bps",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
+      "name": "propose_admin",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "nominee",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 19,
+      "name": "accept_admin",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 20,
+      "name": "set_stake_asset",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

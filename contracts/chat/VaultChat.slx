@@ -1,0 +1,255 @@
+// ============================================================================
+// VaultChat v2 — XelisVault Protocol
+// ============================================================================
+// Minimal, zero-custody, cryptographically verified identity registry and
+// sealed dead-drop mailbox for end-to-end encrypted messaging on XELIS v1.25.0.
+//
+// SECURITY FIXES OVER LEGACY VaultChat (2,579 lines / 127 entries):
+//   * ZERO custody of user funds — NO `fulfill_payment_request` drain, NO
+//     relayer bond overwrite bug, NO `execute_emergency_withdraw` rug switch.
+//     Payments/invoices use native L1 `transfer_payload` directly.
+//   * ZERO farmable 1M VLT anchor reward pool (`message_count` / `sender_count`
+//     are no longer self-reported for emissions).
+//   * ZERO `|` string concatenation/splitting (typed storage keys & structs).
+//   * ZERO plaintext social graph on-chain: sealed mailbox entries store
+//     ONLY opaque ciphertext keyed by derived `mailbox_id: Hash` — NO sender
+//     address, NO recipient address in mailbox storage!
+//   * Real cryptographic identity binding via XELIS v1.25.0:
+//       `Signature::verify(payload, caller.to_point())`
+//     proves the wallet owner signed their X25519 identity key + signed
+//     prekey without EVER exposing the wallet private key outside XSWD.
+//   * Off-chain transport (sdk/xvault/xvault/chat.py) implements real X3DH +
+//     Double Ratchet (Forward Secrecy + Post-Compromise Security) with
+//     ChaCha20-Poly1305 AEAD and NO insecure XOR fallback.
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor         1   only_admin          2   id_key
+//    3   mail_key            4   mail_count_key      5   reg_payload
+//    6   register_identity   7   rotate_prekey       8   revoke_identity
+//    9   post_sealed         10  set_paused          11  propose_admin
+//    12  accept_admin        13  get_identity        14  is_active
+//    15  get_mailbox_count   16  get_sealed          17  get_version
+// ============================================================================
+
+const VERSION: string = "VaultChat v2.0.0"
+
+const MAX_CIPHERTEXT_BYTES: u64 = 4096
+const MAILBOX_RING_SIZE: u64 = 64
+const MAX_TTL_TOPOS: u64 = 172800
+
+const ADMIN_KEY: string = "adm"
+const NOMINEE_KEY: string = "nom"
+const PAUSED_KEY: string = "pz"
+
+const ID_PREFIX: string = "id:"
+const MAIL_PREFIX: string = "mb:"
+const MAIL_COUNT_PREFIX: string = "mc:"
+
+// Events
+const EV_IDENTITY_REGISTERED: u64 = 1
+const EV_PREKEY_ROTATED: u64 = 2
+const EV_IDENTITY_REVOKED: u64 = 3
+const EV_SEALED_POSTED: u64 = 4
+const EV_PAUSED: u64 = 5
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let deployer: Address = Transaction::current().unwrap().source()
+    s.store(ADMIN_KEY, deployer)
+    s.store(PAUSED_KEY, false)
+    return 0
+}
+
+// 1. Admin guard
+fn only_admin() {
+    let s: Storage = Storage::new()
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 2. Identity storage key
+fn id_key(owner: Address, field: string) -> string {
+    return ID_PREFIX + owner.to_string() + ":" + field
+}
+
+// 3. Opaque sealed mailbox slot key
+fn mail_key(mailbox_id: Hash, slot: u64) -> string {
+    return MAIL_PREFIX + mailbox_id.to_hex() + ":" + slot.to_string(10u32)
+}
+
+// 4. Opaque sealed mailbox counter key
+fn mail_count_key(mailbox_id: Hash) -> string {
+    return MAIL_COUNT_PREFIX + mailbox_id.to_hex()
+}
+
+// 5. Canonical domain-separated signing payload for wallet-to-chat binding
+fn reg_payload(owner: Address, identity_pk: Hash, signed_prekey: Hash, version: u64) -> bytes {
+    return "XVCHAT2:ID:".to_bytes() + get_contract_hash().to_bytes() + owner.to_bytes() + identity_pk.to_bytes() + signed_prekey.to_bytes() + version.to_be_bytes()
+}
+
+// 6. Register or re-bind X25519 chat identity + signed prekey using native
+//    XELIS wallet signature verification (Signature::verify + Address::to_point).
+entry register_identity(identity_pk: Hash, signed_prekey: Hash, prekey_sig: bytes, wallet_sig: Signature) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(identity_pk != Hash::zero(), "badpk")
+    require(signed_prekey != Hash::zero(), "badspk")
+    require((prekey_sig.len() as u64) > 0 && (prekey_sig.len() as u64) <= 128, "badsig")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let next_ver: u64 = s.load(id_key(caller, "ver")).unwrap_or(0) + 1
+    let payload: bytes = reg_payload(caller, identity_pk, signed_prekey, next_ver)
+    require(wallet_sig.verify(payload, caller.to_point()), "badwsig")
+
+    s.store(id_key(caller, "ik"), identity_pk)
+    s.store(id_key(caller, "spk"), signed_prekey)
+    s.store(id_key(caller, "sps"), prekey_sig)
+    s.store(id_key(caller, "ver"), next_ver)
+    s.store(id_key(caller, "act"), true)
+    s.store(id_key(caller, "tp"), get_current_topoheight())
+
+    emit_event(EV_IDENTITY_REGISTERED, [caller.to_string(), next_ver.to_string(10u32)])
+    return next_ver
+}
+
+// 7. Rotate signed prekey (authenticated by wallet signature)
+entry rotate_prekey(new_prekey: Hash, new_prekey_sig: bytes, wallet_sig: Signature) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(new_prekey != Hash::zero(), "badspk")
+    require((new_prekey_sig.len() as u64) > 0 && (new_prekey_sig.len() as u64) <= 128, "badsig")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let is_act: bool = s.load(id_key(caller, "act")).unwrap_or(false)
+    require(is_act, "inactive")
+
+    let ik_opt: optional<Hash> = s.load(id_key(caller, "ik"))
+    require(ik_opt.is_some(), "noid")
+    let ik: Hash = ik_opt.expect("guarded")
+    let next_ver: u64 = s.load(id_key(caller, "ver")).unwrap_or(0) + 1
+    let payload: bytes = reg_payload(caller, ik, new_prekey, next_ver)
+    require(wallet_sig.verify(payload, caller.to_point()), "badwsig")
+
+    s.store(id_key(caller, "spk"), new_prekey)
+    s.store(id_key(caller, "sps"), new_prekey_sig)
+    s.store(id_key(caller, "ver"), next_ver)
+    s.store(id_key(caller, "tp"), get_current_topoheight())
+
+    emit_event(EV_PREKEY_ROTATED, [caller.to_string(), next_ver.to_string(10u32)])
+    return next_ver
+}
+
+// 8. Revoke chat identity (caller only)
+entry revoke_identity() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let is_act: bool = s.load(id_key(caller, "act")).unwrap_or(false)
+    require(is_act, "inactive")
+    s.store(id_key(caller, "act"), false)
+    s.store(id_key(caller, "tp"), get_current_topoheight())
+    emit_event(EV_IDENTITY_REVOKED, [caller.to_string()])
+    return 0
+}
+
+// 9. Post an opaque sealed-sender envelope into a derived ring mailbox.
+//    ZERO sender or recipient addresses stored on-chain (privacy by design).
+entry post_sealed(mailbox_id: Hash, ciphertext: bytes, ttl_topos: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(mailbox_id != Hash::zero(), "badmb")
+    let ct_len: u64 = ciphertext.len() as u64
+    require(ct_len > 0 && ct_len <= MAX_CIPHERTEXT_BYTES, "badsize")
+    require(ttl_topos > 0 && ttl_topos <= MAX_TTL_TOPOS, "badttl")
+
+    let ckey: string = mail_count_key(mailbox_id)
+    let count: u64 = s.load(ckey).unwrap_or(0)
+    let slot: u64 = count % MAILBOX_RING_SIZE
+    let exp_topo: u64 = get_current_topoheight() + ttl_topos
+
+    s.store(mail_key(mailbox_id, slot) + ":ct", ciphertext)
+    s.store(mail_key(mailbox_id, slot) + ":ex", exp_topo)
+    s.store(ckey, count + 1)
+
+    emit_event(EV_SEALED_POSTED, [mailbox_id.to_hex(), slot.to_string(10u32)])
+    return slot
+}
+
+// 10. Pause/unpause writes (admin)
+entry set_paused(paused: bool) -> u64 {
+    only_admin()
+    Storage::new().store(PAUSED_KEY, paused)
+    emit_event(EV_PAUSED, [paused ? "true" : "false"])
+    return 0
+}
+
+// 11. Two-step admin transfer
+entry propose_admin(nominee: Address) -> u64 {
+    only_admin()
+    Storage::new().store(NOMINEE_KEY, nominee)
+    return 0
+}
+
+// 12. Accept admin role
+entry accept_admin() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let nom_opt: optional<Address> = s.load(NOMINEE_KEY)
+    require(nom_opt.is_some(), "nonom")
+    require(caller == nom_opt.expect("guarded"), "notauth")
+    s.store(ADMIN_KEY, caller)
+    s.delete(NOMINEE_KEY)
+    return 0
+}
+
+// 13. Read registered identity bundle
+pub fn get_identity(owner: Address) -> (Hash, Hash, bytes, u64, bool, u64) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(id_key(owner, "ik")).unwrap_or(Hash::zero()),
+        s.load(id_key(owner, "spk")).unwrap_or(Hash::zero()),
+        s.load(id_key(owner, "sps")).unwrap_or(b""),
+        s.load(id_key(owner, "ver")).unwrap_or(0),
+        s.load(id_key(owner, "act")).unwrap_or(false),
+        s.load(id_key(owner, "tp")).unwrap_or(0)
+    )
+}
+
+// 14. Check active identity status
+pub fn is_active(owner: Address) -> bool {
+    return Storage::new().load(id_key(owner, "act")).unwrap_or(false)
+}
+
+// 15. Total messages ever posted to a derived mailbox
+pub fn get_mailbox_count(mailbox_id: Hash) -> u64 {
+    return Storage::new().load(mail_count_key(mailbox_id)).unwrap_or(0)
+}
+
+// 16. Read a sealed envelope slot (returns empty bytes if expired or missing)
+pub fn get_sealed(mailbox_id: Hash, slot: u64) -> (bytes, u64, bool) {
+    let s: Storage = Storage::new()
+    let exp: u64 = s.load(mail_key(mailbox_id, slot) + ":ex").unwrap_or(0)
+    if exp == 0 || get_current_topoheight() > exp {
+        return (b"", exp, true)
+    }
+    return (s.load(mail_key(mailbox_id, slot) + ":ct").unwrap_or(b""), exp, false)
+}
+
+// 17. Version
+pub fn get_version() -> string {
+    return VERSION
+}

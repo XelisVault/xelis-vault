@@ -349,17 +349,135 @@ def test_release_payout_is_bound_to_committed_recipient():
 
 
 def test_deposit_entry_has_no_address_param():
-    """The V5 deposit must take ONLY (Hash, u64) — the recipient must never
-    appear in plaintext invoke params (the V4 flaw, lint rule R11)."""
+    """The V5 deposit (archived under superseded/) must take ONLY (Hash, u64) —
+    the recipient must never appear in plaintext invoke params (lint rule R11)."""
     contract = os.path.join(os.path.dirname(__file__), "..", "contracts",
-                            "mixer", "PrivacyMixerV5.slx")
+                            "mixer", "superseded", "PrivacyMixerV5.slx")
     src = open(contract, encoding="utf-8").read()
     m = re.search(r"^entry\s+deposit\s*\(([^)]*)\)", src, re.MULTILINE)
-    assert m, "deposit entry not found in PrivacyMixerV5.slx"
+    assert m, "deposit entry not found in superseded/PrivacyMixerV5.slx"
     params = m.group(1)
     assert "Address" not in params, \
         f"deposit leaks an address in its params: deposit({params})"
     assert "Hash" in params and "u64" in params
+
+
+# ---------------------------------------------------------------------------
+# PrivacyMixer V6 (Ring Dead-Drop, Ristretto255 DLEQ linkable ring sig)
+# ---------------------------------------------------------------------------
+
+def test_v6_valid_ring_release_and_double_spend_rejection():
+    from xvault.mixer_v6 import (
+        DENOM_0, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+    )
+    sim = PrivacyMixerV6Sim(owner="owner")
+    keys = [keygen() for _ in range(4)]
+    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_0) for _, pk in keys]
+    sim.topo += MIN_DELAY_TOPO
+
+    signer = 2
+    sig = sign_ring(
+        sim.contract_hash, 0, "xel:alice", idxs, [pk for _, pk in keys], signer, keys[signer][0]
+    )
+    payout = sim.release("bot", 0, idxs, sig, "xel:alice")
+    expected_fee = DENOM_0 * sim.fee_bps // 10_000
+    assert payout == DENOM_0 - expected_fee - sim.bounty
+    assert sim.payouts["bot"] == sim.bounty
+    assert sim.balance == sim.pending + sim.fees_owed
+
+    # Double-spend with SAME key image (even with a different recipient or ring) must fail
+    with pytest.raises(MixerError, match="spent"):
+        sim.release("bot", 0, idxs, sig, "xel:alice")
+    sig2 = sign_ring(
+        sim.contract_hash, 0, "xel:bob", idxs, [pk for _, pk in keys], signer, keys[signer][0]
+    )
+    with pytest.raises(MixerError, match="spent"):
+        sim.release("bot", 0, idxs, sig2, "xel:bob")
+
+
+def test_v6_recipient_tampering_duplicate_and_locked_rejected():
+    from xvault.mixer_v6 import (
+        DENOM_1, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+    )
+    sim = PrivacyMixerV6Sim(owner="owner")
+    keys = [keygen() for _ in range(4)]
+    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_1) for _, pk in keys]
+    sig = sign_ring(
+        sim.contract_hash, 1, "xel:victim", idxs, [pk for _, pk in keys], 1, keys[1][0]
+    )
+    # Locked before unlock topo
+    with pytest.raises(MixerError, match="locked"):
+        sim.release("bot", 1, idxs, sig, "xel:victim")
+
+    sim.topo += MIN_DELAY_TOPO
+    # Duplicate ring index rejected
+    dup_idxs = [idxs[0], idxs[0], idxs[1], idxs[2]]
+    with pytest.raises(MixerError, match="dupring"):
+        sim.release("bot", 1, dup_idxs, sig, "xel:victim")
+
+    # Recipient tampering fails ring proof verification
+    with pytest.raises(MixerError, match="badproof"):
+        sim.release("attacker", 1, idxs, sig, "xel:attacker")
+
+    # Wrong contract hash (cross-deployment replay) fails ring proof verification
+    wrong_sig = sign_ring(
+        b"\x22" * 32, 1, "xel:victim", idxs, [pk for _, pk in keys], 1, keys[1][0]
+    )
+    with pytest.raises(MixerError, match="badproof"):
+        sim.release("bot", 1, idxs, wrong_sig, "xel:victim")
+
+
+def test_v6_emergency_exit_pro_rata_and_fee_double_cap():
+    from xvault.mixer_v6 import (
+        DENOM_0, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+    )
+    sim = PrivacyMixerV6Sim(owner="owner")
+    keys = [keygen() for _ in range(5)]
+    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_0) for _, pk in keys]
+    sim.topo += MIN_DELAY_TOPO
+    # Release 1 note to accrue fees
+    sig0 = sign_ring(sim.contract_hash, 0, "xel:u0", idxs[:4], [pk for _, pk in keys[:4]], 0, keys[0][0])
+    sim.release("bot", 0, idxs[:4], sig0, "xel:u0")
+    assert sim.fees_owed > 0
+
+    # Simulate external shortfall: raise_alarm freezes deposits, emergency_exit wipes fees
+    sim.balance -= DENOM_0  # deficit of 1 note
+    assert sim.raise_alarm() == 0
+    assert sim.paused is True
+    sim.emergency_exit("owner")
+    assert sim.emode is True
+    assert sim.fees_owed == 0
+
+    # Fee claim cannot touch depositor funds
+    with pytest.raises(MixerError):
+        sim.claim_fees("owner", 1)
+
+    # Remaining depositor gets pro-rata share (balance / pending) minus bounty
+    # balance = 3 * DENOM_0 + fee_from_sig0; pending = 4 * DENOM_0
+    ratio = sim.balance * (10**9) // sim.pending
+    expected_share = DENOM_0 * ratio // (10**9)
+    sig1 = sign_ring(sim.contract_hash, 0, "xel:u1", idxs[1:], [pk for _, pk in keys[1:]], 0, keys[1][0])
+    payout = sim.release("bot", 0, idxs[1:], sig1, "xel:u1")
+    assert payout == expected_share - sim.bounty
+
+
+def test_v6_contract_has_zero_cross_calls_and_binds_contract_hash():
+    import json
+    root = os.path.join(os.path.dirname(__file__), "..")
+    src = open(os.path.join(root, "contracts", "mixer", "PrivacyMixerV6.slx"), encoding="utf-8").read()
+    assert "Contract::new" not in src
+    assert ".call(" not in src
+    assert ".delegate(" not in src
+    assert "get_contract_hash().to_bytes()" in src
+    assert "RistrettoPoint::H" in src
+    assert "EMODE_SCALE: u128 = 1000000000u128" in src
+    # Deposit must not take Address
+    m = re.search(r"^entry\s+deposit\s*\(([^)]*)\)", src, re.MULTILINE)
+    assert m and "Address" not in m.group(1) and "RistrettoPoint" in m.group(1)
+    # ABI parity check
+    abi = json.load(open(os.path.join(root, "abi", "PrivacyMixerV6.abi.json"), encoding="utf-8"))
+    names = {e["name"] for e in abi["data"]}
+    assert {"deposit", "release", "emergency_exit", "raise_alarm", "claim_fees"} <= names
 
 
 # ---------------------------------------------------------------------------

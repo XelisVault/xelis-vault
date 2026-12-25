@@ -284,6 +284,55 @@ def fuzz_x12(seed: int) -> None:
     assert seed_pos["x"] == pl0 and seed_pos["w"] == 0
 
 
+def fuzz_zero_free_lunch(seed: int) -> None:
+    """X14 (v2.0.0): Zero Free Lunch invariant — an attacker running arbitrary
+    buy -> add_liquidity -> remove_liquidity -> sell sequences at fee=0 OR
+    fee=30 bps can NEVER end with more XEL than they started with."""
+    for fee_bps in (0, 30):
+        rng = random.Random(5000 + seed + fee_bps)
+        dex = DexSim(cfg={"swap_fee_bps": fee_bps})
+        dex.set_launchpad("lpx")
+        asset = "f0" * 32
+        dex.create_pool("lpx", asset,
+                        rng.randrange(50, 3000) * XEL,
+                        rng.randrange(10**7, 10**12))
+        start_xel = 10_000 * XEL
+        dex.wallets["att"]["xel"] = start_xel
+        dex.wallets["att"]["assets"][asset] = 0
+        # Perform random swaps to skew x/tl ratio
+        for _ in range(rng.randrange(1, 5)):
+            try:
+                dex.swap_xel("att", asset, rng.randrange(5, 200) * XEL)
+            except AssertionError:
+                pass
+        p = dex.pools[asset]
+        tok_held = dex.wallets["att"]["assets"][asset]
+        if tok_held > 0:
+            add_xel = min(dex.wallets["att"]["xel"], p["x"] * tok_held // p["y"] + XEL)
+            try:
+                dex.add_liquidity("att", asset, add_xel, tok_held)
+                pos = dex.lp[(asset, "att")]
+                if pos["w"] > 0:
+                    dex.remove_liquidity("att", asset, pos["w"])
+                try:
+                    dex.claim_lp_fees("att", asset)
+                except AssertionError:
+                    pass
+            except AssertionError:
+                pass
+        rem_tok = dex.wallets["att"]["assets"][asset]
+        if rem_tok > 0:
+            try:
+                dex.swap_tokens("att", asset, rem_tok)
+            except AssertionError:
+                pass
+        assert dex.wallets["att"]["xel"] <= start_xel, (
+            f"seed {seed} fee {fee_bps}: FREE LUNCH "
+            f"+{dex.wallets['att']['xel'] - start_xel}"
+        )
+        dex.check_invariants()
+
+
 def main() -> int:
     for seed in range(SEEDS):
         fuzz_d21(seed)
@@ -291,6 +340,7 @@ def main() -> int:
         fuzz_ix6(seed)
         fuzz_d23(seed)
         fuzz_x12(seed)
+        fuzz_zero_free_lunch(seed)
     print(f"AUDIT 3 (v4.1+v1.2+v1.3 FUZZ): PASS — {SEEDS} seeds x (D21 "
           "deposits, X7 price-neutral adds, IX6 ungated sells, D23 LP fee "
           "share, X12 seed-floor removes); I2 pots identity, no double "

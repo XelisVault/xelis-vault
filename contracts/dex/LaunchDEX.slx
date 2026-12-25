@@ -430,7 +430,7 @@
 //    24  get_pool_by_index     25  get_config            26  get_status_label
 //    27  get_launchpad         28  get_version           29  set_fee_split
 //    30  claim_lp_fees         31  get_lp_info           32  remove_liquidity
-//    33  create_pool_open
+//    33  create_pool_open      34  set_factory_contract  35  set_launchpad_contract
 //
 //   PINNED FOR CROSS-CONTRACT CALLS (see VaultLaunch constants):
 //     chunk 6  = create_pool          (launchpad migrate)
@@ -440,11 +440,11 @@
 //   tests/test_dex_reference.py asserts this table against the source AND
 //   asserts BOTH callers' pinned constants against it — renumbering any
 //   side without the other fails CI. Appending new functions at the END
-//   keeps every pinned id stable (the v1.1, v1.2, v1.3 and v1.4 additions
-//   did exactly that).
+//   keeps every pinned id stable (the v1.1, v1.2, v1.3, v1.4 and v2.0
+//   additions did exactly that).
 // ============================================================================
 
-const VERSION: string = "LaunchDEX v1.4.1"
+const VERSION: string = "LaunchDEX v2.0.0"
 
 // ---------------------------------------------------------------------------
 // Global capacity (storage growth bound; also the static loop bound of the
@@ -518,6 +518,8 @@ const EMERGENCY_KEY: string = "xpa"
 const LAUNCHPAD_PINNED_KEY: string = "lpp"
 const XEL_ASSET_KEY: string = "xa"
 const FEE_SPLIT_KEY: string = "fsl"
+const FACTORY_CONTRACT_KEY: string = "fct"
+const LAUNCHPAD_CONTRACT_KEY: string = "lpc"
 
 // ---------------------------------------------------------------------------
 // Pool field keys (q:{asset_hex}:{field})
@@ -682,7 +684,14 @@ pub fn create_pool(asset: Hash) -> u64 {
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "nocal")
     let caller: Address = caller_opt.expect("guarded")
-    require(caller == lpx, "notlpx")
+    let lp_c_opt: optional<Hash> = s.load(LAUNCHPAD_CONTRACT_KEY)
+    if lp_c_opt.is_some() {
+        let lp_c: Hash = lp_c_opt.expect("guarded")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == lp_c, "badsrc")
+    } else {
+        require(caller == lpx, "notlpx")
+    }
 
     require(s.load(EMERGENCY_KEY).unwrap_or(false) == false, "paused")
 
@@ -796,7 +805,15 @@ pub fn set_pool_buys_paused(asset: Hash, flag: bool) -> u64 {
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "nocal")
     let caller: Address = caller_opt.expect("guarded")
-    require(caller == lpx, "notlpx")
+    let lp_c_opt: optional<Hash> = s.load(LAUNCHPAD_CONTRACT_KEY)
+    if lp_c_opt.is_some() {
+        let lp_c: Hash = lp_c_opt.expect("guarded")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        let via_contract: bool = cc_opt.is_some() && cc_opt.expect("guarded") == lp_c
+        require(via_contract || caller == lpx, "notlpx")
+    } else {
+        require(caller == lpx, "notlpx")
+    }
 
     require_pool(asset)
 
@@ -1106,19 +1123,33 @@ entry add_liquidity(asset: Hash) -> u64 {
     s.store(lkey + LPF_SNAP_XEL, s.load(pool_key(asset, F_LP_ACC_XEL)).unwrap_or(0))
     s.store(lkey + LPF_SNAP_TOK, s.load(pool_key(asset, F_LP_ACC_TOK)).unwrap_or(0))
 
+    // X14 (v2.0.0 — CRITICAL FIX): proportional Uniswap-V2 LP minting.
+    // Previously minted `xel_eff` (1:1), letting an attacker buy to inflate
+    // `x / tl`, add liquidity at 1:1, and remove pro-rata for profit.
+    // Floor-rounding BOTH sides guarantees zero value extraction:
+    //   out_x = floor(minted * (x + xel_eff) / (tl + minted)) <= xel_eff
+    //   out_y = floor(minted * (y + tok_eff) / (tl + minted)) <= tok_eff
+    let tl: u64 = s.load(pool_key(asset, F_LP_TOTAL)).unwrap_or(0)
+    require(tl > 0, "empty")
+    let shares_x: u128 = (xel_eff as u128) * (tl as u128) / (x as u128)
+    let shares_y: u128 = (tok_eff as u128) * (tl as u128) / (y as u128)
+    let minted_u128: u128 = shares_x < shares_y ? shares_x : shares_y
+    require(minted_u128 >= 1u128, "minlp")
+    require(minted_u128 <= 18446744073709551615u128, "ovf")
+    let minted: u64 = minted_u128 as u64
+
     // Reserves only grow, at the SAME ratio (IX3/IX7); the caller's LP
-    // parts and the pool's total depth grow by the effective XEL side,
-    // and — X12 — so does the caller's WITHDRAWABLE balance (what
-    // remove_liquidity may burn; the seed minted none, IX9).
+    // parts and the pool's total depth grow by the proportional shares
+    // (`minted`), and — X12 — so does the caller's WITHDRAWABLE balance
+    // (what remove_liquidity may burn; the seed minted none, IX9).
     s.store(pool_key(asset, F_XEL_RESERVE), x + xel_eff)
     s.store(pool_key(asset, F_TOK_RESERVE), y + tok_eff)
     let lp: u64 = s.load(pool_key(asset, F_LP_COUNT)).unwrap_or(0)
     s.store(pool_key(asset, F_LP_COUNT), checked_add(lp, 1))
-    s.store(lkey + LPF_XEL, checked_add(parts, xel_eff))
+    s.store(lkey + LPF_XEL, checked_add(parts, minted))
     let w: u64 = s.load(lkey + LPF_W).unwrap_or(0)
-    s.store(lkey + LPF_W, checked_add(w, xel_eff))
-    let tl: u64 = s.load(pool_key(asset, F_LP_TOTAL)).unwrap_or(0)
-    s.store(pool_key(asset, F_LP_TOTAL), checked_add(tl, xel_eff))
+    s.store(lkey + LPF_W, checked_add(w, minted))
+    s.store(pool_key(asset, F_LP_TOTAL), checked_add(tl, minted))
 
     // Refunds of the donor's own fresh deposit (never the reserves), and
     // only after every state write (X9: state first, transfers last).
@@ -1760,6 +1791,16 @@ pub fn create_pool_open(asset: Hash) -> u64 {
     // any pool exists, then the pin can be frozen safely.
     require(s.load(LAUNCHPAD_KEY).is_some(), "nolpx")
 
+    // v2.0.0: optional contract-caller authentication via XELIS v1.25.0
+    // get_contract_caller() — closes permissionless pool squatting when
+    // set_factory_contract() has pinned the CommunityLaunch contract hash.
+    let fct_opt: optional<Hash> = s.load(FACTORY_CONTRACT_KEY)
+    if fct_opt.is_some() {
+        let fct: Hash = fct_opt.expect("guarded")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == fct, "badsrc")
+    }
+
     require(s.load(EMERGENCY_KEY).unwrap_or(false) == false, "paused")
 
     // One pool per asset, forever (IX4).
@@ -1842,5 +1883,39 @@ pub fn create_pool_open(asset: Hash) -> u64 {
     emit_event(EV_POOL_CREATED, [asset.to_hex(), xel_seed.to_string(10u32), tok_seed.to_string(10u32), caller.to_string()])
     // Cross-called chunks return 0 on success (the v1.4 convention —
     // the second-migration fix documented at create_pool).
+    return 0
+}
+
+// ============================================================================
+// 34. SET FACTORY CONTRACT — pin CommunityLaunch hash (get_contract_caller).
+// ============================================================================
+// Closes permissionless pool squatting on create_pool_open: once set, ONLY
+// calls originating directly from this contract hash may seed open pools.
+// Freezes with LAUNCHPAD_PINNED_KEY at the first pool (X4).
+// ============================================================================
+entry set_factory_contract(factory: Hash) -> u64 {
+    only_admin()
+    let s: Storage = Storage::new()
+    require(s.load(LAUNCHPAD_PINNED_KEY).unwrap_or(false) == false, "pinned")
+    require(factory != Hash::zero(), "badaddr")
+    s.store(FACTORY_CONTRACT_KEY, factory)
+    emit_event(EV_PARAM_SET, ["factory_contract", factory.to_hex()])
+    return 0
+}
+
+// ============================================================================
+// 35. SET LAUNCHPAD CONTRACT — pin VaultLaunch hash (get_contract_caller).
+// ============================================================================
+// Upgrades create_pool and set_pool_buys_paused from signer-based auth to
+// cryptographic contract-caller authentication via get_contract_caller().
+// Freezes with LAUNCHPAD_PINNED_KEY at the first pool (X4).
+// ============================================================================
+entry set_launchpad_contract(lp_hash: Hash) -> u64 {
+    only_admin()
+    let s: Storage = Storage::new()
+    require(s.load(LAUNCHPAD_PINNED_KEY).unwrap_or(false) == false, "pinned")
+    require(lp_hash != Hash::zero(), "badaddr")
+    s.store(LAUNCHPAD_CONTRACT_KEY, lp_hash)
+    emit_event(EV_PARAM_SET, ["launchpad_contract", lp_hash.to_hex()])
     return 0
 }

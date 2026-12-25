@@ -1,0 +1,156 @@
+{
+  "data": [
+    {
+      "entry_id": 10,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pubkey",
+          "type": "RistrettoPoint"
+        },
+        {
+          "name": "delay",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "release",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "denom_idx",
+          "type": "u8"
+        },
+        {
+          "name": "ring_indices",
+          "type": "u64[]"
+        },
+        {
+          "name": "key_image",
+          "type": "RistrettoPoint"
+        },
+        {
+          "name": "c0",
+          "type": "Scalar"
+        },
+        {
+          "name": "responses",
+          "type": "Scalar[]"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "pause",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "unpause",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "emergency_exit",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "raise_alarm",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 16,
+      "name": "set_fee_bps",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "bps",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 17,
+      "name": "set_bounty",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "bounty",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
+      "name": "set_fee_recipient",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "recipient",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 19,
+      "name": "claim_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 20,
+      "name": "propose_owner",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "nominee",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 21,
+      "name": "accept_owner",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 22,
+      "name": "renounce_ownership",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

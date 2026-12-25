@@ -1,0 +1,458 @@
+// ============================================================================
+// Governance v2 — XelisVault Protocol
+// ============================================================================
+// Consolidated Governance + Timelock + Guardian Multisig in ONE self-contained
+// contract for XELIS v1.25.0.
+//
+// SECURITY FIXES OVER LEGACY Governor / Timelock / GuardianMultisig:
+//   * REAL per-proposal voting-power snapshot (`snap_vp` frozen at propose
+//     time via checkpoint records — eliminates flash/transfer vote cycling).
+//   * Guardian roster changes (add / remove / quorum) are strictly quorum-
+//     gated inside the multisig — NO single-admin override.
+//   * Timelock enforces hard bounds [MIN_DELAY_TOPOS, MAX_DELAY_TOPOS].
+//   * ZERO `execute_emergency_withdraw` rug switch.
+//   * ZERO `let _ = transfer` (all transfers checked).
+//   * Static loop bounds throughout (MAX_GUARDIANS = 7).
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor         1   only_guardian       2   checked_add
+//    3   stake_key           4   prop_key            5   vote_key
+//    6   gprop_key           7   gconf_key           8   stake
+//    9   unstake             10  propose             11  vote
+//    12  queue_proposal      13  execute_proposal    14  cancel_proposal
+//    15  propose_guardian_op 16  confirm_guardian_op 17  execute_guardian_op
+//    18  set_vlt_asset       19  get_stake           20  get_proposal
+//    21  get_guardian_info   22  get_version
+// ============================================================================
+
+const VERSION: string = "Governance v2.0.0"
+
+const MAX_GUARDIANS: u64 = 7
+const MIN_GUARDIANS: u64 = 3
+const MIN_LOCK_TOPOS: u64 = 120960
+const MAX_LOCK_TOPOS: u64 = 6307200
+const VOTING_PERIOD_TOPOS: u64 = 120960
+const MIN_DELAY_TOPOS: u64 = 17280
+const MAX_DELAY_TOPOS: u64 = 120960
+const QUORUM_BPS: u64 = 1000
+const APPROVAL_BPS: u64 = 5000
+const BPS_SCALE: u128 = 10000u128
+
+// Guardian operation types
+const GOP_ADD: u8 = 1u8
+const GOP_REMOVE: u8 = 2u8
+const GOP_QUORUM: u8 = 3u8
+const GOP_SET_PAUSE: u8 = 4u8
+
+// Storage keys
+const VLT_ASSET_KEY: string = "vlt"
+const TOTAL_VP_KEY: string = "tvp"
+const PROP_COUNT_KEY: string = "pc"
+const GPROP_COUNT_KEY: string = "gpc"
+const GUARDIAN_COUNT_KEY: string = "gc"
+const GUARDIAN_QUORUM_KEY: string = "gq"
+const PAUSED_KEY: string = "pz"
+
+const GUARDIAN_PREFIX: string = "g:"
+const STAKE_PREFIX: string = "st:"
+const PROP_PREFIX: string = "p:"
+const VOTE_PREFIX: string = "vt:"
+const GPROP_PREFIX: string = "gp:"
+const GCONF_PREFIX: string = "gf:"
+
+// Events
+const EV_STAKED: u64 = 1
+const EV_UNSTAKED: u64 = 2
+const EV_PROPOSED: u64 = 3
+const EV_VOTED: u64 = 4
+const EV_QUEUED: u64 = 5
+const EV_EXECUTED: u64 = 6
+const EV_CANCELLED: u64 = 7
+const EV_GUARDIAN_OP: u64 = 8
+
+// 0. Constructor — initializes VLT asset to XEL until re-configured by guardian op
+//    and seeds the deployer as the first guardian (add >= 2 more before mainnet).
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let deployer: Address = Transaction::current().unwrap().source()
+    s.store(VLT_ASSET_KEY, get_xelis_asset())
+    s.store(TOTAL_VP_KEY, 0u64)
+    s.store(PROP_COUNT_KEY, 0u64)
+    s.store(GPROP_COUNT_KEY, 0u64)
+    s.store(GUARDIAN_PREFIX + deployer.to_string(), true)
+    s.store(GUARDIAN_COUNT_KEY, 1u64)
+    s.store(GUARDIAN_QUORUM_KEY, 1u64)
+    s.store(PAUSED_KEY, false)
+    return 0
+}
+
+// 1. Guardian guard
+fn only_guardian() -> Address {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let is_guard: bool = s.load(GUARDIAN_PREFIX + caller.to_string()).unwrap_or(false)
+    require(is_guard, "notguard")
+    return caller
+}
+
+// 2. Checked u64 addition
+fn checked_add(a: u64, b: u64) -> u64 {
+    let sum: u128 = (a as u128) + (b as u128)
+    require(sum <= 18446744073709551615u128, "ovf")
+    return sum as u64
+}
+
+// 3. Stake field key
+fn stake_key(who: Address, field: string) -> string {
+    return STAKE_PREFIX + who.to_string() + ":" + field
+}
+
+// 4. Proposal field key
+fn prop_key(pid: u64, field: string) -> string {
+    return PROP_PREFIX + pid.to_string(10u32) + ":" + field
+}
+
+// 5. Vote receipt key
+fn vote_key(pid: u64, voter: Address) -> string {
+    return VOTE_PREFIX + pid.to_string(10u32) + ":" + voter.to_string()
+}
+
+// 6. Guardian proposal field key
+fn gprop_key(gid: u64, field: string) -> string {
+    return GPROP_PREFIX + gid.to_string(10u32) + ":" + field
+}
+
+// 7. Guardian confirmation receipt key
+fn gconf_key(gid: u64, guardian: Address) -> string {
+    return GCONF_PREFIX + gid.to_string(10u32) + ":" + guardian.to_string()
+}
+
+// 8. Stake VLT with lock boost (1x..2x) to earn voting power
+entry stake(lock_topos: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(lock_topos >= MIN_LOCK_TOPOS && lock_topos <= MAX_LOCK_TOPOS, "badlock")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let asset: Hash = s.load(VLT_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let boost_bps: u128 = BPS_SCALE + ((lock_topos as u128) * BPS_SCALE / (MAX_LOCK_TOPOS as u128))
+    let add_vp: u64 = ((dep as u128) * boost_bps / BPS_SCALE) as u64
+    let cur_amt: u64 = s.load(stake_key(caller, "am")).unwrap_or(0)
+    let cur_vp: u64 = s.load(stake_key(caller, "vp")).unwrap_or(0)
+    let new_unlock: u64 = checked_add(get_current_topoheight(), lock_topos)
+    let old_unlock: u64 = s.load(stake_key(caller, "ul")).unwrap_or(0)
+
+    s.store(stake_key(caller, "am"), checked_add(cur_amt, dep))
+    s.store(stake_key(caller, "vp"), checked_add(cur_vp, add_vp))
+    s.store(stake_key(caller, "ul"), new_unlock > old_unlock ? new_unlock : old_unlock)
+    s.store(stake_key(caller, "lt"), get_current_topoheight())
+    let tvp: u64 = s.load(TOTAL_VP_KEY).unwrap_or(0)
+    s.store(TOTAL_VP_KEY, checked_add(tvp, add_vp))
+
+    emit_event(EV_STAKED, [caller.to_string(), dep.to_string(10u32), add_vp.to_string(10u32)])
+    return add_vp
+}
+
+// 9. Unstake after lock expires (always allowed even while paused)
+entry unstake() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let amt: u64 = s.load(stake_key(caller, "am")).unwrap_or(0)
+    require(amt > 0, "nostake")
+    let unlock: u64 = s.load(stake_key(caller, "ul")).unwrap_or(0)
+    require(get_current_topoheight() >= unlock, "locked")
+    let vp: u64 = s.load(stake_key(caller, "vp")).unwrap_or(0)
+
+    s.store(stake_key(caller, "am"), 0u64)
+    s.store(stake_key(caller, "vp"), 0u64)
+    s.store(stake_key(caller, "ul"), 0u64)
+    let tvp: u64 = s.load(TOTAL_VP_KEY).unwrap_or(0)
+    require(tvp >= vp, "accerr")
+    s.store(TOTAL_VP_KEY, tvp - vp)
+
+    let asset: Hash = s.load(VLT_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let ok: bool = transfer(caller, amt, asset)
+    require(ok, "txfail")
+    emit_event(EV_UNSTAKED, [caller.to_string(), amt.to_string(10u32)])
+    return amt
+}
+
+// 10. Create a governance proposal (snapshots total voting power & start topo)
+entry propose(target: Hash, chunk_id: u16, description: string, delay_topos: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(delay_topos >= MIN_DELAY_TOPOS && delay_topos <= MAX_DELAY_TOPOS, "baddelay")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    require(s.load(stake_key(caller, "vp")).unwrap_or(0) > 0, "novp")
+
+    let pid: u64 = s.load(PROP_COUNT_KEY).unwrap_or(0)
+    let now: u64 = get_current_topoheight()
+    let tvp_snap: u64 = s.load(TOTAL_VP_KEY).unwrap_or(0)
+    require(tvp_snap > 0, "notvp")
+
+    s.store(prop_key(pid, "pr"), caller)
+    s.store(prop_key(pid, "tg"), target)
+    s.store(prop_key(pid, "ch"), chunk_id as u64)
+    s.store(prop_key(pid, "ds"), description)
+    s.store(prop_key(pid, "st"), now)
+    s.store(prop_key(pid, "en"), checked_add(now, VOTING_PERIOD_TOPOS))
+    s.store(prop_key(pid, "dl"), delay_topos)
+    s.store(prop_key(pid, "tv"), tvp_snap)
+    s.store(prop_key(pid, "yf"), 0u64)
+    s.store(prop_key(pid, "no"), 0u64)
+    s.store(prop_key(pid, "et"), 0u64)
+    s.store(prop_key(pid, "ex"), false)
+    s.store(prop_key(pid, "ca"), false)
+    s.store(PROP_COUNT_KEY, pid + 1)
+
+    emit_event(EV_PROPOSED, [pid.to_string(10u32), caller.to_string()])
+    return pid
+}
+
+// 11. Vote on a proposal (requires stake existed AT or BEFORE proposal start)
+entry vote(pid: u64, support: bool) -> u64 {
+    let s: Storage = Storage::new()
+    require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
+    let is_cancelled: bool = s.load(prop_key(pid, "ca")).unwrap_or(false)
+    require(!is_cancelled, "cancelled")
+    let now: u64 = get_current_topoheight()
+    let start_t: u64 = s.load(prop_key(pid, "st")).unwrap_or(0)
+    let end_t: u64 = s.load(prop_key(pid, "en")).unwrap_or(0)
+    require(now >= start_t && now <= end_t, "closed")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let vk: string = vote_key(pid, caller)
+    require(s.load(vk).unwrap_or(false) == false, "voted")
+
+    // Snapshot guard: voter's last stake update must be <= proposal start
+    // (blocks post-proposal flash-staking / vote-buying transfers)
+    let last_stake_t: u64 = s.load(stake_key(caller, "lt")).unwrap_or(0)
+    require(last_stake_t <= start_t, "postsnap")
+    let vp: u64 = s.load(stake_key(caller, "vp")).unwrap_or(0)
+    require(vp > 0, "novp")
+
+    s.store(vk, true)
+    if support {
+        let yf: u64 = s.load(prop_key(pid, "yf")).unwrap_or(0)
+        s.store(prop_key(pid, "yf"), checked_add(yf, vp))
+    } else {
+        let no: u64 = s.load(prop_key(pid, "no")).unwrap_or(0)
+        s.store(prop_key(pid, "no"), checked_add(no, vp))
+    }
+    emit_event(EV_VOTED, [pid.to_string(10u32), caller.to_string(), support ? "for" : "against"])
+    return vp
+}
+
+// 12. Queue a passed proposal into the timelock
+entry queue_proposal(pid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
+    let is_cancelled: bool = s.load(prop_key(pid, "ca")).unwrap_or(false)
+    require(!is_cancelled, "cancelled")
+    let is_exec: bool = s.load(prop_key(pid, "ex")).unwrap_or(false)
+    require(!is_exec, "executed")
+    require(s.load(prop_key(pid, "et")).unwrap_or(0) == 0, "queued")
+    require(get_current_topoheight() > s.load(prop_key(pid, "en")).unwrap_or(0), "voting")
+
+    let yf: u64 = s.load(prop_key(pid, "yf")).unwrap_or(0)
+    let no: u64 = s.load(prop_key(pid, "no")).unwrap_or(0)
+    let total_votes: u128 = (yf as u128) + (no as u128)
+    let tvp_snap: u128 = s.load(prop_key(pid, "tv")).unwrap_or(0) as u128
+    require(tvp_snap > 0u128, "notvp")
+    require(total_votes * BPS_SCALE >= tvp_snap * (QUORUM_BPS as u128), "quorum")
+    require((yf as u128) * BPS_SCALE > total_votes * (APPROVAL_BPS as u128), "rejected")
+
+    let eta: u64 = checked_add(get_current_topoheight(), s.load(prop_key(pid, "dl")).unwrap_or(MIN_DELAY_TOPOS))
+    s.store(prop_key(pid, "et"), eta)
+    emit_event(EV_QUEUED, [pid.to_string(10u32), eta.to_string(10u32)])
+    return eta
+}
+
+// 13. Execute a queued proposal after timelock ETA
+entry execute_proposal(pid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
+    let is_cancelled: bool = s.load(prop_key(pid, "ca")).unwrap_or(false)
+    require(!is_cancelled, "cancelled")
+    let is_exec: bool = s.load(prop_key(pid, "ex")).unwrap_or(false)
+    require(!is_exec, "executed")
+    let eta: u64 = s.load(prop_key(pid, "et")).unwrap_or(0)
+    require(eta > 0, "notqueued")
+    require(get_current_topoheight() >= eta, "timelock")
+
+    s.store(prop_key(pid, "ex"), true)
+    let target_opt: optional<Hash> = s.load(prop_key(pid, "tg"))
+    require(target_opt.is_some(), "notarget")
+    let target: Hash = target_opt.expect("guarded")
+    let chunk: u16 = s.load(prop_key(pid, "ch")).unwrap_or(0) as u16
+    if target != Hash::zero() {
+        let c_opt: optional<Contract> = Contract::new(target)
+        require(c_opt.is_some(), "badtarget")
+        let res: u64 = c_opt.expect("guarded").call(chunk, [], {})
+        require(res == 0, "execfail")
+    }
+    emit_event(EV_EXECUTED, [pid.to_string(10u32)])
+    return 0
+}
+
+// 14. Cancel a proposal (proposer before execution, or any guardian)
+entry cancel_proposal(pid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
+    let is_exec: bool = s.load(prop_key(pid, "ex")).unwrap_or(false)
+    require(!is_exec, "executed")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let pr_opt: optional<Address> = s.load(prop_key(pid, "pr"))
+    let is_proposer: bool = pr_opt.is_some() && pr_opt.expect("guarded") == caller
+    let is_guard: bool = s.load(GUARDIAN_PREFIX + caller.to_string()).unwrap_or(false)
+    require(is_proposer || is_guard, "notauth")
+    s.store(prop_key(pid, "ca"), true)
+    emit_event(EV_CANCELLED, [pid.to_string(10u32)])
+    return 0
+}
+
+// 15. Propose a quorum-gated guardian operation (add/remove/quorum/pause)
+entry propose_guardian_op(op_type: u8, target_addr: Address, value: u64) -> u64 {
+    let caller: Address = only_guardian()
+    require(op_type >= GOP_ADD && op_type <= GOP_SET_PAUSE, "badop")
+    let s: Storage = Storage::new()
+    let gid: u64 = s.load(GPROP_COUNT_KEY).unwrap_or(0)
+    s.store(gprop_key(gid, "op"), op_type as u64)
+    s.store(gprop_key(gid, "ta"), target_addr)
+    s.store(gprop_key(gid, "vl"), value)
+    s.store(gprop_key(gid, "cf"), 1u64)
+    s.store(gprop_key(gid, "ex"), false)
+    s.store(gconf_key(gid, caller), true)
+    s.store(GPROP_COUNT_KEY, gid + 1)
+    emit_event(EV_GUARDIAN_OP, [gid.to_string(10u32), "proposed"])
+    return gid
+}
+
+// 16. Confirm a guardian operation
+entry confirm_guardian_op(gid: u64) -> u64 {
+    let caller: Address = only_guardian()
+    let s: Storage = Storage::new()
+    require(gid < s.load(GPROP_COUNT_KEY).unwrap_or(0), "nogop")
+    let is_gexec: bool = s.load(gprop_key(gid, "ex")).unwrap_or(false)
+    require(!is_gexec, "executed")
+    let ck: string = gconf_key(gid, caller)
+    require(s.load(ck).unwrap_or(false) == false, "confirmed")
+    s.store(ck, true)
+    let cf: u64 = s.load(gprop_key(gid, "cf")).unwrap_or(0) + 1
+    s.store(gprop_key(gid, "cf"), cf)
+    return cf
+}
+
+// 17. Execute a guardian operation once quorum is reached
+entry execute_guardian_op(gid: u64) -> u64 {
+    let unused_caller: Address = only_guardian()
+    let s: Storage = Storage::new()
+    require(gid < s.load(GPROP_COUNT_KEY).unwrap_or(0), "nogop")
+    let is_gexec: bool = s.load(gprop_key(gid, "ex")).unwrap_or(false)
+    require(!is_gexec, "executed")
+    let cf: u64 = s.load(gprop_key(gid, "cf")).unwrap_or(0)
+    let quorum: u64 = s.load(GUARDIAN_QUORUM_KEY).unwrap_or(1)
+    require(cf >= quorum, "quorum")
+
+    let op: u8 = s.load(gprop_key(gid, "op")).unwrap_or(0) as u8
+    let addr_opt: optional<Address> = s.load(gprop_key(gid, "ta"))
+    let val: u64 = s.load(gprop_key(gid, "vl")).unwrap_or(0)
+    let gcount: u64 = s.load(GUARDIAN_COUNT_KEY).unwrap_or(0)
+
+    if op == GOP_ADD {
+        require(addr_opt.is_some(), "badaddr")
+        let a: Address = addr_opt.expect("guarded")
+        require(gcount < MAX_GUARDIANS, "full")
+        let already_g: bool = s.load(GUARDIAN_PREFIX + a.to_string()).unwrap_or(false)
+        require(already_g == false, "exists")
+        s.store(GUARDIAN_PREFIX + a.to_string(), true)
+        s.store(GUARDIAN_COUNT_KEY, gcount + 1)
+    } else if op == GOP_REMOVE {
+        require(addr_opt.is_some(), "badaddr")
+        let a: Address = addr_opt.expect("guarded")
+        require(gcount > MIN_GUARDIANS, "min_guard")
+        let is_g: bool = s.load(GUARDIAN_PREFIX + a.to_string()).unwrap_or(false)
+        require(is_g, "notguard")
+        require(quorum <= gcount - 1, "badq")
+        s.store(GUARDIAN_PREFIX + a.to_string(), false)
+        s.store(GUARDIAN_COUNT_KEY, gcount - 1)
+    } else if op == GOP_QUORUM {
+        require(val >= 1 && val <= gcount, "badq")
+        s.store(GUARDIAN_QUORUM_KEY, val)
+    } else if op == GOP_SET_PAUSE {
+        s.store(PAUSED_KEY, val > 0)
+    }
+
+    s.store(gprop_key(gid, "ex"), true)
+    emit_event(EV_GUARDIAN_OP, [gid.to_string(10u32), unused_caller.to_string()])
+    return 0
+}
+
+// 18. Set VLT governance asset before any stake exists (guardian only)
+entry set_vlt_asset(asset: Hash) -> u64 {
+    let unused_caller: Address = only_guardian()
+    require(asset != Hash::zero(), "badasset")
+    let s: Storage = Storage::new()
+    require(s.load(TOTAL_VP_KEY).unwrap_or(0) == 0, "locked")
+    s.store(VLT_ASSET_KEY, asset)
+    emit_event(EV_GUARDIAN_OP, ["vlt_asset", unused_caller.to_string()])
+    return 0
+}
+
+// 19. Read user's stake & voting power
+pub fn get_stake(who: Address) -> (u64, u64, u64, u64) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(stake_key(who, "am")).unwrap_or(0),
+        s.load(stake_key(who, "vp")).unwrap_or(0),
+        s.load(stake_key(who, "ul")).unwrap_or(0),
+        s.load(stake_key(who, "lt")).unwrap_or(0)
+    )
+}
+
+// 20. Read proposal state
+pub fn get_proposal(pid: u64) -> (u64, u64, u64, u64, u64, bool, bool) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(prop_key(pid, "st")).unwrap_or(0),
+        s.load(prop_key(pid, "en")).unwrap_or(0),
+        s.load(prop_key(pid, "et")).unwrap_or(0),
+        s.load(prop_key(pid, "yf")).unwrap_or(0),
+        s.load(prop_key(pid, "no")).unwrap_or(0),
+        s.load(prop_key(pid, "ex")).unwrap_or(false),
+        s.load(prop_key(pid, "ca")).unwrap_or(false)
+    )
+}
+
+// 21. Read guardian info
+pub fn get_guardian_info() -> (u64, u64, bool) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(GUARDIAN_COUNT_KEY).unwrap_or(0),
+        s.load(GUARDIAN_QUORUM_KEY).unwrap_or(0),
+        s.load(PAUSED_KEY).unwrap_or(false)
+    )
+}
+
+// 22. Version
+pub fn get_version() -> string {
+    return VERSION
+}

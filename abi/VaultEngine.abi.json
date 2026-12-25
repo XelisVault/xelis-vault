@@ -1,0 +1,192 @@
+{
+  "data": [
+    {
+      "entry_id": 14,
+      "name": "init_xusd",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset_id",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "set_oracle",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "oracle",
+          "type": "Hash"
+        },
+        {
+          "name": "feed_id",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 16,
+      "name": "open_vault",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 17,
+      "name": "add_collateral",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
+      "name": "borrow",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 19,
+      "name": "repay",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 20,
+      "name": "withdraw_collateral",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 21,
+      "name": "liquidate",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 22,
+      "name": "redeem",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "min_xel_out",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 23,
+      "name": "set_paused",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 24,
+      "name": "set_params",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "min_cr_bps",
+          "type": "u64"
+        },
+        {
+          "name": "liq_penalty_bps",
+          "type": "u64"
+        },
+        {
+          "name": "stability_bps",
+          "type": "u64"
+        },
+        {
+          "name": "redeem_fee_bps",
+          "type": "u64"
+        },
+        {
+          "name": "grace_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 25,
+      "name": "claim_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 26,
+      "name": "propose_admin",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "nominee",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 27,
+      "name": "accept_admin",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

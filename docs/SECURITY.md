@@ -34,7 +34,42 @@ Honest words, because "audited" gets people hurt:
 
 ## State of the codebase
 
-### v17 (current, this tree)
+### Current Protocol Suite (internally audited, machine-checked in CI, no external audit yet)
+
+All 8 active contracts under `contracts/` compile cleanly with `silex-cli`,
+match their committed `abi/*.abi.json` byte-for-byte, match their header
+`CHUNK TABLE` exactly, and pass `scripts/lint_silex.py` with **0 BLOCKER /
+0 ERROR / 0 WARNING**:
+
+- **`LaunchDEX.slx` v2.0.0** — fixes the critical v1.4.1 1:1 LP minting bug
+  in `add_liquidity` by enforcing exact proportional Uniswap-V2 share minting
+  `min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))` in `u128` with
+  overflow guards, plus `get_contract_caller()` pin setters.
+- **`PrivacyMixerV6.slx` v6.0.0** — supersedes archived V5 with fixed-base
+  DLEQ linkable ring signatures on native Ristretto255 (`G`, `H`, `Scalar`,
+  `Transcript`, `MemoryStorage`), contract-hash replay binding, zero cross-calls,
+  `1e9` emergency pro-rata scaling, and double-capped `claim_fees`.
+- **`StakedOracle.slx` v2.0.0** — bounded committee (`MAX_PROVIDERS = 32`),
+  pure stake-weighted median (Sybil split-invariant), mandatory unbonding delay,
+  slashing across both active and pending unbonding stake, `ReadOnlyStorage`
+  layout (`f:<id>:px|tp|cb|ms`), double-capped `claim_fees`, no
+  `force_update_price` backdoor.
+- **`VaultEngine.slx` v4.0.0** — single-contract CDP with native mintable
+  `xUSD`, `ReadOnlyStorage` oracle reads, `MemoryStorage` reentrancy guard,
+  price-independent `BTreeStore` redemption index (`coll_per_debt`), all 3
+  legacy liquidation bugs fixed, double-capped `claim_fees`, no volatile 1:1
+  PSM, no broken `*_confidential` stubs.
+- **`VaultChat.slx` v2.0.0** — zero-custody identity registry verified via
+  `Signature::verify(payload, caller.to_point())` (contract-hash bound) plus
+  opaque sealed dead-drop mailbox; paired with `sdk/xvault/xvault/chat.py`
+  (X3DH + Double Ratchet + ChaCha20-Poly1305 AEAD, Sealed Sender, zero XOR
+  fallback).
+- **`Governance.slx` v2.0.0** — consolidated Governance + Timelock + Guardian
+  Multisig with stake-timestamp proposal snapshots (`last_stake_t <= start_t`),
+  bounded timelock delays, quorum-gated guardian ops, no
+  `execute_emergency_withdraw`.
+
+### v17 (historical context)
 
 - `contracts/launchpad/VaultLaunch.slx` — the launchpad (v2: two-path
   graduation, graduated fee, migration fee, team vesting; v3: declared

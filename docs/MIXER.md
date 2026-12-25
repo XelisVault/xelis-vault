@@ -1,4 +1,43 @@
-# PrivacyMixer V5 "Dead-Drop" — Design Specification
+# PrivacyMixer V6 "Ring Dead-Drop" — Design Specification
+
+> **CURRENT ACTIVE CONTRACT:** `contracts/mixer/PrivacyMixerV6.slx` (v6.0.0)
+> **Status:** Internally audited, machine-checked in CI, no external audit yet.
+> `contracts/mixer/superseded/PrivacyMixerV5.slx` is archived for history and
+> superseded by V6.
+
+PrivacyMixer V6 replaces V5's hash-only bearer commitment (which allowed an
+archive node to link depositor and recipient once `release()` revealed the
+preimage) with a **fixed-base DLEQ linkable ring signature** over native
+XELIS v1.25.0 Ristretto255 primitives (`RistrettoPoint::G`,
+`RistrettoPoint::H`, `Scalar`, `Transcript`, `MemoryStorage`).
+
+## V6 Cryptographic Design
+
+- **Generators:** `G = RistrettoPoint::G`, `H = RistrettoPoint::H` (independent
+  nothing-up-my-sleeve generator from `PedersenGens::default()`, unknown
+  `log_G(H)` — no `hash_to_point` required).
+- **Deposit:** `deposit(pubkey: RistrettoPoint, delay: u64)` stores only
+  `P = x * G` and `unlock_topo = current_topo + delay` under fixed
+  denominations (`10 / 100 / 1000 XEL`). No `Address`, secret, or recipient
+  ever appears at deposit time (lint rule R11).
+- **Release:** `release(denom_idx, ring_indices, key_image, c0, responses, recipient)`
+  verifies a fixed-base DLEQ linkable ring proof (`4 <= k <= 16` distinct
+  unlocked members enforced via `MemoryStorage`), binding
+  `get_contract_hash()`, `denom_idx`, `recipient`, `key_image = x * H`, and
+  every ring member `(idx, P_i)` inside a Merlin `Transcript`
+  (`XVMIX6:RING:V1` / `XVMIX6:STEP:V1`).
+- **Soundness & Limits:**
+  - Unlinkable under DDH + ROM within the ring of size `k` (even to an archive node).
+  - Double-spend blocked by storing `Hash::blake3(key_image.to_bytes())`.
+  - Front-running blocked by binding `recipient` and `contract` hash in the transcript.
+  - Zero cross-contract calls; `EMODE_SCALE = 10^9` pro-rata emergency exits;
+    double-capped `claim_fees`.
+  - Honest caveat: unlinkability fails if the depositor reuses scalar `x` or
+    funds the recipient directly from the depositor wallet.
+
+---
+
+# PrivacyMixer V5 "Dead-Drop" — Archived Design Specification (Superseded by V6)
 
 > **STATUS: ON HOLD (founder decision, 2026-09).** The dead-drop model is
 > sound (the recipient never appears on-chain and never pays gas), but the

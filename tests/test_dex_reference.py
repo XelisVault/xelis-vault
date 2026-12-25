@@ -360,7 +360,52 @@ def test_fees_are_extracted_not_pooled_x3():
 
 
 def test_version_string():
-    assert 'const VERSION: string = "LaunchDEX v1.4.1"' in DEX_CONTRACT.read_text()
+    assert 'const VERSION: string = "LaunchDEX v2.0.0"' in DEX_CONTRACT.read_text()
+
+
+def test_v20_zero_free_lunch_lp_exploit_closed():
+    """CRITICAL v2.0.0 regression: reproduces the exact LaunchDEX v1.4.1
+    exploit loop (buy -> add_liquidity -> remove_liquidity -> sell) at BOTH
+    fee=0 and fee=30 bps across 60 random regimes, proving proportional LP
+    minting (X14) makes value extraction strictly impossible."""
+    import random
+    for fee_bps in (0, 30):
+        for seed in range(60):
+            rng = random.Random(9000 + seed + fee_bps)
+            dex = DexSim(cfg={"swap_fee_bps": fee_bps})
+            dex.set_launchpad("lpx")
+            a = "aa" * 32
+            seed_xel = rng.randrange(50, 2000) * XEL
+            seed_tok = rng.randrange(10**7, 10**12)
+            dex.create_pool("lpx", a, seed_xel, seed_tok)
+            start_xel = 5000 * XEL
+            dex.wallets["att"]["xel"] = start_xel
+            dex.wallets["att"]["assets"][a] = 0
+            # Buy to inflate pool XEL reserve relative to tl
+            buy_amt = rng.randrange(10, 500) * XEL
+            tok_bought = dex.swap_xel("att", a, buy_amt)
+            p = dex.pools[a]
+            # Add liquidity at ratio with all bought tokens
+            add_xel = min(dex.wallets["att"]["xel"], p["x"] * tok_bought // p["y"] + XEL)
+            try:
+                dex.add_liquidity("att", a, add_xel, tok_bought)
+            except AssertionError:
+                continue
+            pos = dex.lp[(a, "att")]
+            assert pos["w"] > 0
+            dex.remove_liquidity("att", a, pos["w"])
+            rem_tok = dex.wallets["att"]["assets"][a]
+            if rem_tok > 0:
+                try:
+                    dex.swap_tokens("att", a, rem_tok)
+                except AssertionError:
+                    pass
+            end_xel = dex.wallets["att"]["xel"]
+            assert end_xel <= start_xel, (
+                f"seed={seed} fee={fee_bps}: attacker profited "
+                f"{end_xel - start_xel} atomic XEL!"
+            )
+            dex.check_invariants()
 
 
 # ===========================================================================

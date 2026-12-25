@@ -141,6 +141,22 @@ def accrual_increment(lp_part: int, total_depth: int) -> int:
     return lp_part * ACC_SCALE // total_depth
 
 
+def lp_mint_shares(xel_eff: int, tok_eff: int,
+                   xel_reserve: int, tok_reserve: int,
+                   total_depth: int) -> int:
+    """X14 (v2.0.0): proportional Uniswap-V2 LP minting, floored on both
+    sides so add_liquidity can never extract value from an existing pool:
+      minted = min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))."""
+    if total_depth <= 0 or xel_reserve <= 0 or tok_reserve <= 0:
+        raise ValueError("empty")
+    shares_x = xel_eff * total_depth // xel_reserve
+    shares_y = tok_eff * total_depth // tok_reserve
+    minted = min(shares_x, shares_y)
+    if minted < 1:
+        raise ValueError("minlp")
+    return minted
+
+
 def remove_outs(xel_reserve: int, token_reserve: int,
                 parts: int, total_depth: int) -> tuple:
     """X12 (v1.3): the pro-rata exit quote remove_liquidity pays —
@@ -206,6 +222,8 @@ GLOBAL_KEYS = {
     "min_swap_tokens": "mst", "max_swap_tokens": "mxs",
     "emergency": "xpa", "launchpad_pinned": "lpp",
     "fee_split_bps": "fsl",
+    "factory_contract": "fct",
+    "launchpad_contract": "lpc",
 }
 
 # ---------------------------------------------------------------------------
@@ -302,6 +320,16 @@ def claim_lp_fees_params(asset_hex: str) -> list:
     """claim_lp_fees (public, pull): pays the caller's OWN accrued
     provider fees on both sides (X10/D23). No deposits needed."""
     return [val_hash(asset_hex)]
+
+
+def set_factory_contract_params(factory_hash: str) -> list:
+    """set_factory_contract (admin, pre-freeze): pin CommunityLaunch hash."""
+    return [val_hash(factory_hash)]
+
+
+def set_launchpad_contract_params(launchpad_hash: str) -> list:
+    """set_launchpad_contract (admin, pre-freeze): pin VaultLaunch hash."""
+    return [val_hash(launchpad_hash)]
 
 
 # ---------------------------------------------------------------------------

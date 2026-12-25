@@ -79,7 +79,7 @@ def test_pinned_cross_call_chunk_x13():
 
 def test_version_strings():
     assert 'const VERSION: string = "CommunityLaunch v1.0.1"' in CONTRACT.read_text()
-    assert 'const VERSION: string = "LaunchDEX v1.4.1"' in DEX_CONTRACT.read_text()
+    assert 'const VERSION: string = "LaunchDEX v2.0.0"' in DEX_CONTRACT.read_text()
 
 
 def test_storage_keys_and_defaults_match_the_sdk():

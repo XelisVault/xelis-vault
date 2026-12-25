@@ -197,6 +197,8 @@ LAUNCHDEX_ENTRY_IDS = {
     "set_fee_split": 29,
     "claim_lp_fees": 30,
     "remove_liquidity": 32,
+    "set_factory_contract": 34,
+    "set_launchpad_contract": 35,
 }
 
 LAUNCHDEX_ENTRY_IDS_ALT = {
@@ -212,6 +214,8 @@ LAUNCHDEX_ENTRY_IDS_ALT = {
     "set_fee_split": 9,
     "claim_lp_fees": 10,
     "remove_liquidity": 11,
+    "set_factory_contract": 12,
+    "set_launchpad_contract": 13,
 }
 
 # ---------------------------------------------------------------------------

@@ -121,10 +121,10 @@ if 'const VERSION: string = "VaultLaunch v4.2.0"' not in CONTRACT:
     fails.append("contract: VERSION is not v4.2.0")
 if "v4.2.0" not in DOC:
     fails.append("doc: LAUNCHPAD.md does not say v4.2.0")
-if 'const VERSION: string = "LaunchDEX v1.4.1"' not in DEX_CONTRACT:
-    fails.append("dex contract: VERSION is not v1.4.1")
-if "v1.4.1" not in DEX_DOC:
-    fails.append("doc: DEX.md does not say v1.4.1")
+if 'const VERSION: string = "LaunchDEX v2.0.0"' not in DEX_CONTRACT:
+    fails.append("dex contract: VERSION is not v2.0.0")
+if "v2.0.0" not in DEX_DOC:
+    fails.append("doc: DEX.md does not say v2.0.0")
 # v3 sanity: the D10/D11/D12 views are documented in the frontend guide
 for concept in ["vesting_plan", "get_social_links", "get_volume_stats",
                 "get_market_cap_history", "get_trading_stats"]:

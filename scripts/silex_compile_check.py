@@ -30,6 +30,11 @@ CONTRACTS = [
     ("contracts/community/CommunityLaunch.slx", "abi/CommunityLaunch.abi.json"),
     ("contracts/dex/LaunchDEX.slx", "abi/LaunchDEX.abi.json"),
     ("contracts/launchpad/VaultLaunch.slx", "abi/VaultLaunch.abi.json"),
+    ("contracts/mixer/PrivacyMixerV6.slx", "abi/PrivacyMixerV6.abi.json"),
+    ("contracts/oracle/StakedOracle.slx", "abi/StakedOracle.abi.json"),
+    ("contracts/vault/VaultEngine.slx", "abi/VaultEngine.abi.json"),
+    ("contracts/chat/VaultChat.slx", "abi/VaultChat.abi.json"),
+    ("contracts/governance/Governance.slx", "abi/Governance.abi.json"),
 ]
 
 

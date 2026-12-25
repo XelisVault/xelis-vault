@@ -191,6 +191,30 @@
         }
       ],
       "type": "entry"
+    },
+    {
+      "entry_id": 34,
+      "name": "set_factory_contract",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "factory",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 35,
+      "name": "set_launchpad_contract",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "lp_hash",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
     }
   ],
   "internal_types": [],

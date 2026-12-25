@@ -1,4 +1,14 @@
 // ============================================================================
+// SUPERSEDED — DO NOT DEPLOY TO MAINNET
+// ============================================================================
+// This file is archived for historical reference only. It was superseded by
+// `contracts/mixer/PrivacyMixerV6.slx` ("Ring Dead-Drop"), which replaces the
+// single-note hash commitment with a fixed-base DLEQ linkable ring signature
+// over XELIS v1.25.0 native Ristretto255 primitives so deposits and releases
+// are unlinkable even to an archive node.
+// ============================================================================
+//
+// ============================================================================
 // PrivacyMixer V5 "Dead-Drop" — XelisVault Protocol
 // ============================================================================
 // A single, self-contained, mainnet-ready privacy pool for XEL.

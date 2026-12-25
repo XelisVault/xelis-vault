@@ -16,7 +16,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LINTER = REPO_ROOT / "scripts" / "lint_silex.py"
-V5 = REPO_ROOT / "contracts" / "mixer" / "PrivacyMixerV5.slx"
+V6 = REPO_ROOT / "contracts" / "mixer" / "PrivacyMixerV6.slx"
 V4_SUPERSEDED = REPO_ROOT / "contracts" / "mixer" / "superseded" / "PrivacyMixerV4.slx"
 
 BAD_CONTRACT = """\
@@ -99,13 +99,13 @@ class TestLinterCatchesAuditPatterns(unittest.TestCase):
             self.assertIn(f"[{sev}", self.out, f"{rule} must be {sev}")
 
 
-class TestMixerV5StaysClean(unittest.TestCase):
-    """The active contract must never gain a blocking/warning finding."""
+class TestMixerV6StaysClean(unittest.TestCase):
+    """The active contracts must never gain a blocking/warning finding."""
 
-    def test_v5_has_no_blocker_error_or_warning(self):
-        self.assertTrue(V5.is_file(), "contracts/mixer/PrivacyMixerV5.slx missing")
-        code, out = run_linter(V5.parent.parent)
-        self.assertEqual(code, 0, f"linter must pass on V5:\n{out}")
+    def test_v6_and_active_contracts_have_no_blocker_error_or_warning(self):
+        self.assertTrue(V6.is_file(), "contracts/mixer/PrivacyMixerV6.slx missing")
+        code, out = run_linter(V6.parent.parent)
+        self.assertEqual(code, 0, f"linter must pass on V6 and active contracts:\n{out}")
         for line in out.splitlines():
             self.assertNotIn("[BLOCKER]", line)
             self.assertNotIn("[ERROR]", line)

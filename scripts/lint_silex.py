@@ -152,6 +152,79 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "deposits (a strictly safety-increasing write; releases are never "
         "blockable); unpause stays owner-only"
     ),
+    ("PrivacyMixerV6", "release"): (
+        "payout is cryptographically authorized and FRONT-RUN-PROOF via "
+        "fixed-base DLEQ linkable ring signature on Ristretto255: contract "
+        "hash, denomination, recipient, key_image, and ring members are all "
+        "bound in the Merlin Transcript; double-spends are blocked by the "
+        "key_image nullifier and the caller only ever receives the capped bounty"
+    ),
+    ("PrivacyMixerV6", "raise_alarm"): (
+        "permissionless circuit breaker by design: it can only freeze NEW "
+        "deposits when balance < pending (releases remain open)"
+    ),
+    ("StakedOracle", "submit_price"): (
+        "authorized by active staked-provider membership and min_stake check "
+        "for the caller's address; bounded to [min_price, max_price] and "
+        "one submission per (feed, cycle, provider)"
+    ),
+    ("StakedOracle", "aggregate_feed"): (
+        "permissionless aggregation executor: computes the pure stake-weighted "
+        "median over active staked submissions for the cycle, trips the "
+        "circuit breaker on excess jumps, and slashes outliers across both "
+        "active and unbonding stake"
+    ),
+    ("StakedOracle", "request_unstake"): (
+        "caller-scoped unstake request: only moves the caller's OWN active "
+        "stake into their own pending unbonding balance with mandatory delay"
+    ),
+    ("StakedOracle", "withdraw_unstake"): (
+        "caller-scoped pull withdrawal of the caller's OWN unbonded stake "
+        "after the mandatory unbonding delay expires (still slashable until "
+        "withdrawn)"
+    ),
+    ("VaultChat", "register_identity"): (
+        "caller-scoped identity binding cryptographically authorized by "
+        "native wallet Signature::verify(payload, caller.to_point()) bound "
+        "to contract hash, caller, identity_pk, signed_prekey, and version"
+    ),
+    ("VaultChat", "rotate_prekey"): (
+        "caller-scoped prekey rotation cryptographically authorized by "
+        "native wallet Signature::verify(payload, caller.to_point())"
+    ),
+    ("VaultChat", "revoke_identity"): (
+        "caller-scoped identity revocation: only modifies the caller's own "
+        "active flag (id:<caller>:act)"
+    ),
+    ("VaultChat", "post_sealed"): (
+        "permissionless opaque dead-drop mailbox write by design: zero "
+        "custody, zero sender/recipient addresses stored on-chain, bounded "
+        "ciphertext size (4 KB), ring buffer (64 slots), and bounded TTL"
+    ),
+    ("Governance", "unstake"): (
+        "caller-scoped pull withdrawal of the caller's OWN locked stake "
+        "after lock_topos expires (always allowed even while paused)"
+    ),
+    ("Governance", "propose"): (
+        "public proposal creation gated by positive voting power at propose "
+        "time and bounded timelock delay [MIN_DELAY_TOPOS, MAX_DELAY_TOPOS]"
+    ),
+    ("Governance", "vote"): (
+        "caller-scoped vote gated by proposal snapshot (last_stake_t <= "
+        "start_t), voting window, and one-vote-per-(proposal, voter) receipt"
+    ),
+    ("Governance", "queue_proposal"): (
+        "permissionless deadline executor: queues a passed proposal after "
+        "voting ends once quorum and approval thresholds are met"
+    ),
+    ("Governance", "execute_proposal"): (
+        "permissionless timelock executor: executes a queued proposal only "
+        "after its timelock ETA has elapsed"
+    ),
+    ("Governance", "cancel_proposal"): (
+        "authorized by proposer identity or active guardian membership; "
+        "blocked once executed"
+    ),
     ("VaultLaunch", "sell"): (
         "exit path, public by design and NEVER blockable (not by pause, not "
         "by Untrusted status, not by a voting window): the payout goes ONLY "

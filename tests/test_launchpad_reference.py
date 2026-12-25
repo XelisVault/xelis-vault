@@ -424,6 +424,10 @@ class DexSim:
             xel_eff, tok_eff = need_xel, tok_in
         assert xel_eff >= 1 and tok_eff >= 1, "dust"
         assert xel_eff >= dx.MIN_LP_ADD_XEL, "minlp"
+        # X14 (v2.0.0): proportional LP minting (Uniswap-V2, floor-rounded)
+        tl = p["tl"]
+        assert tl > 0, "empty"
+        minted = dx.lp_mint_shares(xel_eff, tok_eff, x, y, tl)
         # IX7: the reserve product drifts by at most one floor unit
         x1, y1 = x + xel_eff, y + tok_eff
         assert abs(x1 * y - x * y1) < max(x, y), "IX7 broken"
@@ -443,9 +447,9 @@ class DexSim:
         p["y"] = y1
         p["lp"] += 1
         pos = self._lp_pos(asset, wallet)
-        pos["x"] += xel_eff
-        pos["w"] += xel_eff            # X12: withdrawable
-        p["tl"] += xel_eff
+        pos["x"] += minted
+        pos["w"] += minted             # X12: withdrawable
+        p["tl"] = tl + minted
         return xel_eff, tok_eff
 
     def remove_liquidity(self, wallet, asset, parts, min_xel_out=0, min_tokens_out=0):
@@ -1765,7 +1769,7 @@ def test_contract_is_substantial_and_documents_its_chunk_table():
     assert "VAULTLAUNCH" not in src or True
     assert 'const VERSION: string = "VaultLaunch v4.2.0"' in src
     dex_src = DEX_CONTRACT.read_text()
-    assert 'const VERSION: string = "LaunchDEX v1.4.1"' in dex_src
+    assert 'const VERSION: string = "LaunchDEX v2.0.0"' in dex_src
     assert "CHUNK TABLE (entry-point IDs" in dex_src
 
 
@@ -1983,11 +1987,19 @@ def test_d23_providers_earn_pro_rata_and_claims_pay_x10():
     for w in ("p1", "p2"):
         dex.wallets[w]["xel"] = 400 * XEL
         dex.wallets[w]["assets"][a] = 10**10
-    dex.add_liquidity("p1", a, 100 * XEL, p["y"] * 100 * XEL // p["x"])
-    dex.add_liquidity("p2", a, 300 * XEL, p["y"] * 300 * XEL // p["x"])
-    assert p["tl"] == 1400 * XEL           # seed + adds
-    assert dex.lp[(a, "p1")]["x"] == 100 * XEL
-    assert dex.lp[(a, "p2")]["x"] == 300 * XEL
+    x_before_p1, y_before_p1, tl_before_p1 = p["x"], p["y"], p["tl"]
+    m1 = dx.lp_mint_shares(100 * XEL, y_before_p1 * 100 * XEL // x_before_p1,
+                           x_before_p1, y_before_p1, tl_before_p1)
+    dex.add_liquidity("p1", a, 100 * XEL, y_before_p1 * 100 * XEL // x_before_p1)
+    x_before_p2, y_before_p2, tl_before_p2 = p["x"], p["y"], p["tl"]
+    m2 = dx.lp_mint_shares(300 * XEL, y_before_p2 * 300 * XEL // x_before_p2,
+                           x_before_p2, y_before_p2, tl_before_p2)
+    dex.add_liquidity("p2", a, 300 * XEL, y_before_p2 * 300 * XEL // x_before_p2)
+    tl_after = 1000 * XEL + m1 + m2
+    assert p["tl"] == tl_after             # seed + proportional minted shares (X14)
+    assert dex.lp[(a, "p1")]["x"] == m1
+    assert dex.lp[(a, "p2")]["x"] == m2
+    assert abs(m2 - m1 * 3) <= 1000        # 75% vs 25% of the ADDED depth (floor rounding)
     # a buy accrues fees on the XEL side; the split is 50/50
     out = dex.swap_xel("t", a, 50 * XEL)
     fee_buy = dx.fee_take(50 * XEL, dex.cfg["swap_fee_bps"])
@@ -1996,7 +2008,7 @@ def test_d23_providers_earn_pro_rata_and_claims_pay_x10():
     assert p["xf"] == fee1 - lp1 + adm_part
     assert p["lx"] == lp1 + lp_part
     assert p["ax"] == dx.accrual_increment(lp1, 1000 * XEL) + \
-        dx.accrual_increment(lp_part, 1400 * XEL)
+        dx.accrual_increment(lp_part, tl_after)
     # the sell side accrues on the token side (same denominator: tl)
     dex.swap_tokens("t", a, out)
     fee_sell = dx.fee_take(out, dex.cfg["swap_fee_bps"])
@@ -2009,7 +2021,7 @@ def test_d23_providers_earn_pro_rata_and_claims_pay_x10():
     earn_seed_x = dx.lp_earnings(p["ax"], seed_pos["sx"], seed_pos["x"])
     assert earn1_x + earn2_x + earn_seed_x <= p["lx"], \
         "IX8: dues can never exceed the pot"
-    assert earn2_x == earn1_x * 3              # 75% vs 25% of the ADDED depth
+    assert abs(earn2_x - earn1_x * 3) <= 3   # 75% vs 25% of the ADDED depth (rounding)
     assert earn_seed_x > earn1_x + earn2_x     # X11: the seed earns the most
     # claims pay out of the pots and leave the invariant intact
     before1 = dex.wallets["p1"]["xel"]

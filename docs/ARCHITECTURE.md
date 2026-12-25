@@ -18,17 +18,21 @@ v13 takes the opposite bet:
 ```
 contracts/
   launchpad/VaultLaunch.slx    the launchpad (active product, self-contained)
-  dex/LaunchDEX.slx            the AMM (v1.4.1: launchpad-pinned + open seeding)
+  dex/LaunchDEX.slx            the AMM (v2.0.0: proportional LP minting fix, launchpad-pinned + open seeding)
   community/CommunityLaunch.slx  the permissionless community-coin factory (v1.0.1)
-  mixer/PrivacyMixerV5.slx     the privacy pool (on hold pending VM features)
-  mixer/superseded/            archived V4 (the R11 regression corpus)
-abi/                           transaction-facing entry tables (compile artifacts)
-sdk/xvault/                    Python CLI + SDK (key-less by design)
-scripts/                       CI tooling: linter, chunk-id verifier, structure check
-tests/                         reference tests (Python ↔ contract parity)
-docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / SECURITY / ARCHITECTURE
+  mixer/PrivacyMixerV6.slx     the privacy pool (v6.0.0: Ristretto255 fixed-base DLEQ ring dead-drop)
+  mixer/superseded/            archived V4 & V5 (historical reference + R11 regression corpus)
+  oracle/StakedOracle.slx      bounded stake-weighted median oracle (v2.0.0, ReadOnlyStorage-ready)
+  vault/VaultEngine.slx        single-contract CDP engine + native xUSD (v4.0.0, BTreeStore redemptions)
+  chat/VaultChat.slx           zero-custody identity registry + sealed dead-drop mailbox (v2.0.0)
+  governance/Governance.slx    consolidated Governance + Timelock + Guardian Multisig (v2.0.0)
+abi/                           transaction-facing entry tables (compile artifacts, CI-pinned)
+sdk/xvault/                    Python CLI + SDK (incl. chat.py X3DH/DR & mixer_v6.py reference)
+scripts/                       CI tooling: linter, chunk-id verifier, compile check, structure check
+tests/                         reference tests (Python <-> contract parity + economic fuzzers)
+docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / ORACLE / VAULT / CHAT / GOVERNANCE / SECURITY / ARCHITECTURE
 legacy/                        the 51 v12 contracts, archived read-only
-.github/workflows/ci.yml       strict CI: lint + chunks + tests + structure
+.github/workflows/ci.yml       strict CI: lint + chunks + compile + tests + structure + audits
 ```
 
 Each active contract lives in its own family directory

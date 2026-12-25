@@ -52,11 +52,20 @@ def check_contracts_layout(repo: Path) -> List[str]:
         if p.suffix != ".slx":
             problems.append(f"contracts/ must contain only .slx files — found {p.relative_to(repo)}")
 
-    # Active contract families, one directory each (v18.4: mixer +
-    # launchpad + dex + community). Adding a family is a deliberate layout
-    # decision: extend this tuple, the CI workflow comment and
-    # docs/ARCHITECTURE.md in the same commit.
-    active_families = ("mixer", "launchpad", "dex", "community")
+    # Active contract families, one directory each:
+    # mixer, launchpad, dex, community, oracle, vault, chat, governance.
+    # Adding a family is a deliberate layout decision: extend this tuple,
+    # the CI workflow comment and docs/ARCHITECTURE.md in the same commit.
+    active_families = (
+        "mixer",
+        "launchpad",
+        "dex",
+        "community",
+        "oracle",
+        "vault",
+        "chat",
+        "governance",
+    )
     for p in slx_files:
         parts = p.relative_to(contracts).parts
         # active contract: contracts/<family>/<Name>.slx (exactly one level)
@@ -179,7 +188,7 @@ def main(argv=None) -> int:
     print("=" * 78)
 
     sections = [
-        ("contracts/ layout (only .slx under contracts/mixer|launchpad|dex|community/)", check_contracts_layout),
+        ("contracts/ layout (only .slx under contracts/mixer|launchpad|dex|community|oracle|vault|chat|governance/)", check_contracts_layout),
         ("no legacy/ imports in active scripts", check_no_legacy_imports),
         ("no secrets in active files", check_no_secrets),
         ("no binary blobs outside legacy/", check_no_blobs),
