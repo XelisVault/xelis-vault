@@ -1,39 +1,65 @@
-# PrivacyMixer V6 "Ring Dead-Drop" — Design Specification
+# PrivacyMixer V6.1 "Ring Dead-Drop" — Design Specification
 
-> **CURRENT ACTIVE CONTRACT:** `contracts/mixer/PrivacyMixerV6.slx` (v6.0.0)
-> **Status:** Internally audited, machine-checked in CI, no external audit yet.
+> **CURRENT ACTIVE CONTRACT:** `contracts/mixer/PrivacyMixerV6.slx` (v6.1.0)
+> **Status:** Internally audited, machine-checked in CI and executed end-to-end
+> on the real XELIS v1.25.0 Silex VM (`silex-cli v1.1.0`), no external audit yet.
 > `contracts/mixer/superseded/PrivacyMixerV5.slx` is archived for history and
-> superseded by V6.
+> superseded by V6.1.
 
-PrivacyMixer V6 replaces V5's hash-only bearer commitment (which allowed an
+PrivacyMixer V6.1 replaces V5's hash-only bearer commitment (which allowed an
 archive node to link depositor and recipient once `release()` revealed the
 preimage) with a **fixed-base DLEQ linkable ring signature** over native
 XELIS v1.25.0 Ristretto255 primitives (`RistrettoPoint::G`,
-`RistrettoPoint::H`, `Scalar`, `Transcript`, `MemoryStorage`).
+`RistrettoPoint::H`, `Scalar`, `Transcript`), paired with a pure-Python
+RFC 9496 Ristretto255 + Merlin v3 (STROBE-128) prover in
+`sdk/xvault/xvault/mixer_v6.py`.
 
-## V6 Cryptographic Design
+## V6.1 Cryptographic & Protocol Design
 
-- **Generators:** `G = RistrettoPoint::G`, `H = RistrettoPoint::H` (independent
-  nothing-up-my-sleeve generator from `PedersenGens::default()`, unknown
-  `log_G(H)` — no `hash_to_point` required).
-- **Deposit:** `deposit(pubkey: RistrettoPoint, delay: u64)` stores only
-  `P = x * G` and `unlock_topo = current_topo + delay` under fixed
-  denominations (`10 / 100 / 1000 XEL`). No `Address`, secret, or recipient
-  ever appears at deposit time (lint rule R11).
-- **Release:** `release(denom_idx, ring_indices, key_image, c0, responses, recipient)`
-  verifies a fixed-base DLEQ linkable ring proof (`4 <= k <= 16` distinct
-  unlocked members enforced via `MemoryStorage`), binding
-  `get_contract_hash()`, `denom_idx`, `recipient`, `key_image = x * H`, and
-  every ring member `(idx, P_i)` inside a Merlin `Transcript`
-  (`XVMIX6:RING:V1` / `XVMIX6:STEP:V1`).
-- **Soundness & Limits:**
-  - Unlinkable under DDH + ROM within the ring of size `k` (even to an archive node).
-  - Double-spend blocked by storing `Hash::blake3(key_image.to_bytes())`.
-  - Front-running blocked by binding `recipient` and `contract` hash in the transcript.
-  - Zero cross-contract calls; `EMODE_SCALE = 10^9` pro-rata emergency exits;
-    double-capped `claim_fees`.
-  - Honest caveat: unlinkability fails if the depositor reuses scalar `x` or
-    funds the recipient directly from the depositor wallet.
+- **Generators:** `G = RistrettoPoint::G` (`e2f2ae0a...2d76`),
+  `H = RistrettoPoint::H` (`8c9240b4...1134`, independent nothing-up-my-sleeve
+  generator from `PedersenGens::default()`, unknown `log_G(H)`).
+- **4 Fixed Denominations:** `1 / 10 / 100 / 1000 XEL` (8 decimals).
+- **Deposit:** `deposit(pubkey: bytes)` stores only canonical 32-byte
+  `P = x * G` with a **uniform protocol cooldown** (default `120` topos ~10 min,
+  owner-bounded `[20, 720]`). No `Address`, secret, recipient, or per-note
+  delay fingerprint ever appears on-chain (lint rule R11). Duplicate pubkeys
+  are rejected (`duppk`) and full Ristretto255 decompression is forced via
+  `.add(RistrettoPoint::identity())` to block poisoned-decoy DoS.
+- **Release:** `release(denom_idx, ring_indices, key_image, c0, responses, recipient, relayer_fee, not_before_topo)`
+  verifies a fixed-base DLEQ linkable ring proof (`4 <= k <= 32` strictly
+  ascending indices — zero `MemoryStorage` overhead), binding
+  `get_contract_hash()`, `denom_idx`, `recipient`, `relayer_fee` (user-signed,
+  replacing owner-controlled bounty!), `not_before_topo`, `key_image = x * H`,
+  and every ring member `(idx, pk)` inside a Merlin `Transcript`
+  (`XVMIX6:RING:V1` / `XVMIX6:STEP:V1`). Self-releases skip the second transfer.
+- **Anti-Deadlock Escape Hatches:**
+  - `emergency_exit` waives cooldown and allows `ring_len >= 1` (pro-rata `1e9`).
+  - **Stale low-liquidity rescue:** if `count < MIN_RING_SIZE` and
+    `now_topo >= unlock + 518400` (~30 days), `ring_len >= 1` is permitted even
+    after ownership renunciation.
+- **Real XELIS v1.25.0 VM Pitfalls Caught & Fixed via Live Execution:**
+  1. `RistrettoPoint` receiver mutation (`add`/`mul_scalar`) — fixed by storing
+     canonical `ki_bytes` and reconstructing `RistrettoPoint::from_bytes(ki_bytes)`
+     on every loop iteration.
+  2. Lazy decompression in `RistrettoPoint::from_bytes` &
+     `Transcript::validate_and_append_point` (accepted `[0xFF; 32]`) — fixed by
+     forcing `.add(RistrettoPoint::identity())` on all external points.
+  3. Opaque `RistrettoPoint` / `Scalar` equality quirks — fixed by comparing
+     canonical `.to_bytes()`.
+  4. `Scalar` aliasing (`let c = c0_sc; c = ...` mutated `c0_sc`, turning
+     `c == c0_sc` into a tautology) — fixed by snapshotting immutable
+     `let c0_canon: bytes = c.to_bytes()` **before** the loop.
+- **Measured Real VM Gas Costs (`silex-cli v1.1.0`, pre-`c0_canon` benchmark):**
+  - `deposit`: `298,276` gas (`0.00298 XEL`)
+  - `release (k = 4, self / relayer)`: `2,999,739` / `3,035,423` gas (`0.03000` / `0.03035 XEL`)
+  - `release (k = 16, self)`: `11,219,295` gas (`0.11219 XEL`, `2.24%` of 5 XEL TX cap)
+  - `release (k = 32, self)`: `22,178,703` gas (`0.22179 XEL`, `4.44%` of 5 XEL TX cap)
+- **Honest Limits:**
+  - Unlinkability holds within the chosen ring (`k = 4..32`) under DDH + ROM,
+    even against an archive node.
+  - Fails ONLY if the user reuses scalar `x`, picks a tiny ring in a low-volume
+    pool, or funds the recipient directly from the depositor wallet.
 
 ---
 

@@ -45,10 +45,16 @@ match their committed `abi/*.abi.json` byte-for-byte, match their header
   in `add_liquidity` by enforcing exact proportional Uniswap-V2 share minting
   `min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))` in `u128` with
   overflow guards, plus `get_contract_caller()` pin setters.
-- **`PrivacyMixerV6.slx` v6.0.0** — supersedes archived V5 with fixed-base
-  DLEQ linkable ring signatures on native Ristretto255 (`G`, `H`, `Scalar`,
-  `Transcript`, `MemoryStorage`), contract-hash replay binding, zero cross-calls,
-  `1e9` emergency pro-rata scaling, and double-capped `claim_fees`.
+- **`PrivacyMixerV6.slx` v6.1.0** — supersedes archived V5 with fixed-base
+  DLEQ linkable ring signatures (`k = 4..32`, `1/10/100/1000 XEL`) on native
+  Ristretto255 + Merlin v3 Transcript, uniform cooldown, user-signed
+  `relayer_fee` + `not_before_topo`, stale 30-day low-liquidity rescue, full
+  point decompression against poisoned decoys, duplicate-pubkey rejection,
+  zero cross-calls, `1e9` emergency pro-rata scaling, and double-capped
+  `claim_fees`. Verified end-to-end on the real XELIS v1.25.0 Silex VM
+  (`silex-cli v1.1.0`), which caught and fixed 4 VM pitfalls (`RistrettoPoint`
+  receiver mutation, lazy decompression, opaque `==` quirks, and `Scalar`
+  aliasing on `c0`).
 - **`StakedOracle.slx` v2.0.0** — bounded committee (`MAX_PROVIDERS = 32`),
   pure stake-weighted median (Sybil split-invariant), mandatory unbonding delay,
   slashing across both active and pending unbonding stake, `ReadOnlyStorage`

@@ -53,6 +53,24 @@ INVOKE_GAS = 5_000_000
 # ---------------------------------------------------------------------------
 MIXER_CONTRACT = "PrivacyMixerV5"
 
+MIXER_V6_CONTRACT = "PrivacyMixerV6"
+
+MIXER_V6_ENTRY_IDS = {
+    "deposit": 11,
+    "release": 12,
+    "pause": 13,
+    "unpause": 14,
+    "emergency_exit": 15,
+    "raise_alarm": 16,
+    "set_fee_bps": 17,
+    "set_cooldown": 18,
+    "set_fee_recipient": 19,
+    "claim_fees": 20,
+    "propose_owner": 21,
+    "accept_owner": 22,
+    "renounce_ownership": 23,
+}
+
 MIXER_ENTRY_IDS = {
     "deposit": 13,
     "release": 14,
@@ -280,6 +298,7 @@ def val_u32(n: int) -> dict:   return _prim("u32", int(n))
 def val_u64(n: int) -> dict:   return _prim("u64", str(int(n)))
 def val_bool(b: bool) -> dict: return _prim("boolean", bool(b))
 def val_str(s: str) -> dict:   return _prim("string", s)
+def val_bytes(b: bytes) -> dict: return {"type": "bytes", "value": list(b)}
 def val_hash(h: str) -> dict:  return _prim("opaque", {"type": "Hash", "value": h})
 def val_addr(a: str) -> dict:  return _prim("opaque", {"type": "Address", "value": a})
 def val_array(cells: list) -> dict:

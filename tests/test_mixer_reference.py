@@ -363,121 +363,391 @@ def test_deposit_entry_has_no_address_param():
 
 
 # ---------------------------------------------------------------------------
-# PrivacyMixer V6 (Ring Dead-Drop, Ristretto255 DLEQ linkable ring sig)
+# PrivacyMixer V6.1 (Ring Dead-Drop, RFC 9496 Ristretto255 + Merlin STROBE-128)
 # ---------------------------------------------------------------------------
 
-def test_v6_valid_ring_release_and_double_spend_rejection():
+def test_v6_exact_xelis_vm_crypto_vectors():
+    """Verify pure-Python RFC 9496 Ristretto255 + Merlin v3 Transcript match
+    the exact reference vectors emitted by the real XELIS v1.25.0 Silex VM."""
     from xvault.mixer_v6 import (
-        DENOM_0, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+        G, G_BYTES, H, H_BYTES, MerlinTranscript,
+        point_encode, point_mul, scalar_encode,
+    )
+    assert point_encode(G) == G_BYTES
+    assert point_encode(H) == H_BYTES
+    assert point_encode(point_mul(42, G)).hex() == (
+        "e00af9c74d9edb8ebcc160ceec97d531cbd6e2956f9e9162b8e9eda260e82e43"
+    )
+    t = MerlinTranscript(b"XVMIX6:RING:V1")
+    t.append_message(b"m", b"abc")
+    pfx = t.challenge_bytes(b"prefix", 32)
+    assert pfx.hex() == (
+        "bc5b731120e2f3c8c579b8dddc0c56ea557208e48b8cf304d86b9dc185c014e7"
+    )
+    lhs = point_encode(point_mul(17 + 11 * 13, G))
+    r1 = point_encode(point_mul(7 * 3, H))
+    assert lhs.hex() == (
+        "124f288e9cde61e6b965a69040d7c60405d94d494a0c5a35d65526cb980d9c01"
+    )
+    assert r1.hex() == (
+        "d2532f948e164c208ffd243ced4d74f51ab8a7e46e0ca955edde7f1708c72522"
+    )
+    step = MerlinTranscript(b"XVMIX6:STEP:V1")
+    step.append_message(b"pfx", pfx)
+    step.append_point(b"L", lhs)
+    step.append_point(b"R", r1)
+    chal = scalar_encode(step.challenge_scalar(b"c"))
+    assert chal.hex() == (
+        "a072c3d4c4c21c3be02cb92fdf6898229244a6b6a6a288bb16be4072eebd0106"
+    )
+
+
+def test_v6_valid_ring_release_self_relayer_and_double_spend_rejection():
+    from xvault.mixer_v6 import (
+        DEFAULT_COOLDOWN_TOPOS, DENOM_0, DENOM_1, MixerError,
+        PrivacyMixerV6Sim, _recipient_bytes_for_sim, keygen, sign_ring,
     )
     sim = PrivacyMixerV6Sim(owner="owner")
+    # 1. Relayer release (k=4, relayer_fee > 0)
     keys = [keygen() for _ in range(4)]
-    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_0) for _, pk in keys]
-    sim.topo += MIN_DELAY_TOPO
+    idxs = [sim.deposit(pk, DENOM_0) for _, pk in keys]
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
 
+    rfee = 1_000_000
+    nbf = sim.topo
+    rcpt_b = _recipient_bytes_for_sim("xel:alice")
     signer = 2
     sig = sign_ring(
-        sim.contract_hash, 0, "xel:alice", idxs, [pk for _, pk in keys], signer, keys[signer][0]
+        sim.contract_hash, 0, rcpt_b, idxs, [pk for _, pk in keys],
+        signer, keys[signer][0], relayer_fee=rfee, not_before_topo=nbf,
     )
-    payout = sim.release("bot", 0, idxs, sig, "xel:alice")
+    payout = sim.release("bot", 0, idxs, sig, "xel:alice", relayer_fee=rfee, not_before_topo=nbf)
     expected_fee = DENOM_0 * sim.fee_bps // 10_000
-    assert payout == DENOM_0 - expected_fee - sim.bounty
-    assert sim.payouts["bot"] == sim.bounty
+    assert payout == DENOM_0 - expected_fee - rfee
+    assert sim.payouts["bot"] == rfee
     assert sim.balance == sim.pending + sim.fees_owed
 
-    # Double-spend with SAME key image (even with a different recipient or ring) must fail
+    # 2. Self-release fast path (caller == recipient -> relayer_fee NOT deducted)
+    sig_self = sign_ring(
+        sim.contract_hash, 0, rcpt_b, idxs, [pk for _, pk in keys],
+        0, keys[0][0], relayer_fee=rfee, not_before_topo=nbf,
+    )
+    payout_self = sim.release("xel:alice", 0, idxs, sig_self, "xel:alice", relayer_fee=rfee, not_before_topo=nbf)
+    assert payout_self == DENOM_0 - expected_fee
+
+    # 3. Double-spend with SAME key image must fail
     with pytest.raises(MixerError, match="spent"):
-        sim.release("bot", 0, idxs, sig, "xel:alice")
-    sig2 = sign_ring(
-        sim.contract_hash, 0, "xel:bob", idxs, [pk for _, pk in keys], signer, keys[signer][0]
+        sim.release("bot", 0, idxs, sig, "xel:alice", relayer_fee=rfee, not_before_topo=nbf)
+    bob_b = _recipient_bytes_for_sim("xel:bob")
+    sig_replay = sign_ring(
+        sim.contract_hash, 0, bob_b, idxs, [pk for _, pk in keys],
+        signer, keys[signer][0], relayer_fee=0, not_before_topo=nbf,
     )
     with pytest.raises(MixerError, match="spent"):
-        sim.release("bot", 0, idxs, sig2, "xel:bob")
+        sim.release("bot", 0, idxs, sig_replay, "xel:bob", relayer_fee=0, not_before_topo=nbf)
+
+    # 4. Larger ring (k=16) on DENOM_1
+    keys16 = [keygen() for _ in range(16)]
+    idxs16 = [sim.deposit(pk, DENOM_1) for _, pk in keys16]
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
+    sig16 = sign_ring(
+        sim.contract_hash, 1, bob_b, idxs16, [pk for _, pk in keys16],
+        7, keys16[7][0], relayer_fee=0, not_before_topo=0,
+    )
+    assert sim.release("xel:bob", 1, idxs16, sig16, "xel:bob") == DENOM_1 - (DENOM_1 * sim.fee_bps // 10_000)
 
 
-def test_v6_recipient_tampering_duplicate_and_locked_rejected():
+def test_v6_poisoned_duplicate_tampering_and_ringorder_rejected():
     from xvault.mixer_v6 import (
-        DENOM_1, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+        DEFAULT_COOLDOWN_TOPOS, DENOM_2, MixerError, PrivacyMixerV6Sim,
+        _recipient_bytes_for_sim, keygen, sign_ring,
     )
     sim = PrivacyMixerV6Sim(owner="owner")
+    # Poisoned non-canonical pubkey and identity rejected
+    with pytest.raises(MixerError, match="badpk"):
+        sim.deposit(b"\xff" * 32, DENOM_2)
+    with pytest.raises(MixerError, match="badpk"):
+        sim.deposit(b"\x00" * 32, DENOM_2)
+
     keys = [keygen() for _ in range(4)]
-    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_1) for _, pk in keys]
-    sig = sign_ring(
-        sim.contract_hash, 1, "xel:victim", idxs, [pk for _, pk in keys], 1, keys[1][0]
+    idxs = [sim.deposit(pk, DENOM_2) for _, pk in keys]
+    # Duplicate pubkey rejected
+    with pytest.raises(MixerError, match="duppk"):
+        sim.deposit(keys[0][1], DENOM_2)
+
+    victim_b = _recipient_bytes_for_sim("xel:victim")
+    sig_cd = sign_ring(
+        sim.contract_hash, 2, victim_b, idxs, [pk for _, pk in keys],
+        1, keys[1][0], relayer_fee=500_000, not_before_topo=0,
     )
-    # Locked before unlock topo
+    # Cooldown locked
     with pytest.raises(MixerError, match="locked"):
-        sim.release("bot", 1, idxs, sig, "xel:victim")
+        sim.release("bot", 2, idxs, sig_cd, "xel:victim", relayer_fee=500_000, not_before_topo=0)
 
-    sim.topo += MIN_DELAY_TOPO
-    # Duplicate ring index rejected
-    dup_idxs = [idxs[0], idxs[0], idxs[1], idxs[2]]
-    with pytest.raises(MixerError, match="dupring"):
-        sim.release("bot", 1, dup_idxs, sig, "xel:victim")
+    nbf = sim.topo + DEFAULT_COOLDOWN_TOPOS + 5
+    sig = sign_ring(
+        sim.contract_hash, 2, victim_b, idxs, [pk for _, pk in keys],
+        1, keys[1][0], relayer_fee=500_000, not_before_topo=nbf,
+    )
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
+    # not_before_topo enforced
+    with pytest.raises(MixerError, match="early"):
+        sim.release("bot", 2, idxs, sig, "xel:victim", relayer_fee=500_000, not_before_topo=nbf)
 
-    # Recipient tampering fails ring proof verification
+    sim.topo += 10
+    # Non-ascending / duplicate ring index rejected
+    with pytest.raises(MixerError, match="ringorder"):
+        sim.release("bot", 2, [idxs[1], idxs[0], idxs[2], idxs[3]], sig, "xel:victim", relayer_fee=500_000, not_before_topo=nbf)
+    with pytest.raises(MixerError, match="ringorder"):
+        sim.release("bot", 2, [idxs[0], idxs[0], idxs[1], idxs[2]], sig, "xel:victim", relayer_fee=500_000, not_before_topo=nbf)
+
+    # Recipient, relayer_fee, not_before_topo, and contract_hash tampering rejected
     with pytest.raises(MixerError, match="badproof"):
-        sim.release("attacker", 1, idxs, sig, "xel:attacker")
-
-    # Wrong contract hash (cross-deployment replay) fails ring proof verification
+        sim.release("attacker", 2, idxs, sig, "xel:attacker", relayer_fee=500_000, not_before_topo=nbf)
+    with pytest.raises(MixerError, match="badproof"):
+        sim.release("bot", 2, idxs, sig, "xel:victim", relayer_fee=500_001, not_before_topo=nbf)
+    with pytest.raises(MixerError, match="badproof"):
+        sim.release("bot", 2, idxs, sig, "xel:victim", relayer_fee=500_000, not_before_topo=nbf - 1)
     wrong_sig = sign_ring(
-        b"\x22" * 32, 1, "xel:victim", idxs, [pk for _, pk in keys], 1, keys[1][0]
+        b"\x22" * 32, 2, victim_b, idxs, [pk for _, pk in keys],
+        1, keys[1][0], relayer_fee=500_000, not_before_topo=nbf,
     )
     with pytest.raises(MixerError, match="badproof"):
-        sim.release("bot", 1, idxs, wrong_sig, "xel:victim")
+        sim.release("bot", 2, idxs, wrong_sig, "xel:victim", relayer_fee=500_000, not_before_topo=nbf)
 
 
-def test_v6_emergency_exit_pro_rata_and_fee_double_cap():
+def test_v6_stale_pool_escape_cooldown_bounds_and_emergency_exit():
     from xvault.mixer_v6 import (
-        DENOM_0, MIN_DELAY_TOPO, MixerError, PrivacyMixerV6Sim, keygen, sign_ring,
+        DEFAULT_COOLDOWN_TOPOS, DENOM_0, MAX_COOLDOWN_TOPOS, MIN_COOLDOWN_TOPOS,
+        STALE_POOL_ESCAPE_TOPOS, MixerError, PrivacyMixerV6Sim,
+        _recipient_bytes_for_sim, keygen, sign_ring,
     )
     sim = PrivacyMixerV6Sim(owner="owner")
+    # Cooldown bounds
+    with pytest.raises(MixerError, match="toolow"):
+        sim.set_cooldown("owner", MIN_COOLDOWN_TOPOS - 1)
+    with pytest.raises(MixerError, match="toohigh"):
+        sim.set_cooldown("owner", MAX_COOLDOWN_TOPOS + 1)
+    sim.set_cooldown("owner", 60)
+    assert sim.cooldown == 60
+    sim.set_cooldown("owner", DEFAULT_COOLDOWN_TOPOS)
+
+    # Low-liquidity pool (< MIN_RING_SIZE) cannot exit k=1 before 30-day stale escape
+    sk0, pk0 = keygen()
+    idx0 = sim.deposit(pk0, DENOM_0)
+    u0_b = _recipient_bytes_for_sim("xel:u0")
+    sig_solo = sign_ring(sim.contract_hash, 0, u0_b, [idx0], [pk0], 0, sk0)
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
+    with pytest.raises(MixerError, match="locked"):
+        sim.release("xel:u0", 0, [idx0], sig_solo, "xel:u0")
+    # After 30 days stale escape succeeds even with k=1
+    sim.topo += STALE_POOL_ESCAPE_TOPOS
+    payout_solo = sim.release("xel:u0", 0, [idx0], sig_solo, "xel:u0")
+    assert payout_solo == DENOM_0 - (DENOM_0 * sim.fee_bps // 10_000)
+
+    # Emergency exit waives cooldown, allows k=1, wipes uncovered fees, pays pro-rata
     keys = [keygen() for _ in range(5)]
-    idxs = [sim.deposit(pk, MIN_DELAY_TOPO, DENOM_0) for _, pk in keys]
-    sim.topo += MIN_DELAY_TOPO
-    # Release 1 note to accrue fees
-    sig0 = sign_ring(sim.contract_hash, 0, "xel:u0", idxs[:4], [pk for _, pk in keys[:4]], 0, keys[0][0])
-    sim.release("bot", 0, idxs[:4], sig0, "xel:u0")
+    idxs = [sim.deposit(pk, DENOM_0) for _, pk in keys]
+    sim.topo += DEFAULT_COOLDOWN_TOPOS
+    sig_a = sign_ring(sim.contract_hash, 0, u0_b, idxs[:4], [pk for _, pk in keys[:4]], 0, keys[0][0])
+    sim.release("xel:u0", 0, idxs[:4], sig_a, "xel:u0")
     assert sim.fees_owed > 0
 
-    # Simulate external shortfall: raise_alarm freezes deposits, emergency_exit wipes fees
-    sim.balance -= DENOM_0  # deficit of 1 note
+    sim.balance -= DENOM_0  # external shortfall
     assert sim.raise_alarm() == 0
     assert sim.paused is True
     sim.emergency_exit("owner")
-    assert sim.emode is True
-    assert sim.fees_owed == 0
-
-    # Fee claim cannot touch depositor funds
+    assert sim.emode is True and sim.fees_owed == 0
     with pytest.raises(MixerError):
         sim.claim_fees("owner", 1)
 
-    # Remaining depositor gets pro-rata share (balance / pending) minus bounty
-    # balance = 3 * DENOM_0 + fee_from_sig0; pending = 4 * DENOM_0
     ratio = sim.balance * (10**9) // sim.pending
     expected_share = DENOM_0 * ratio // (10**9)
-    sig1 = sign_ring(sim.contract_hash, 0, "xel:u1", idxs[1:], [pk for _, pk in keys[1:]], 0, keys[1][0])
-    payout = sim.release("bot", 0, idxs[1:], sig1, "xel:u1")
-    assert payout == expected_share - sim.bounty
+    sig_em = sign_ring(sim.contract_hash, 0, u0_b, [idxs[1]], [keys[1][1]], 0, keys[1][0])
+    assert sim.release("xel:u0", 0, [idxs[1]], sig_em, "xel:u0") == expected_share
+
+
+def test_v6_decoy_selector_note_roundtrip_and_valuecell_params(tmp_path):
+    from xvault.mixer_v6 import (
+        DENOM_0, NoteV6, deposit_v6_params, keygen, prepare_deposit_v6,
+        release_v6_params, select_decoys,
+    )
+    ring = select_decoys(pool_count=40, own_index=12, ring_size=8)
+    assert len(ring) == 8
+    assert 12 in ring
+    assert ring == sorted(set(ring))
+
+    note = prepare_deposit_v6("testnet", "a" * 64, DENOM_0)
+    note.leaf_index = 2
+    p = tmp_path / "note_v6.json"
+    note.save(str(p))
+    assert NoteV6.load(str(p)) == note
+
+    d_params = deposit_v6_params(note)
+    assert len(d_params) == 1 and d_params[0]["type"] == "bytes" and len(d_params[0]["value"]) == 32
+
+    rcpt = random_address(False)
+    pks = [keygen()[1] for _ in range(4)]
+    pks[2] = bytes.fromhex(note.pubkey_hex)
+    r_params, sig = release_v6_params(note, rcpt, [0, 1, 2, 3], pks, relayer_fee=1000, not_before_topo=10)
+    assert len(r_params) == 8 and len(sig.responses) == 4
 
 
 def test_v6_contract_has_zero_cross_calls_and_binds_contract_hash():
     import json
     root = os.path.join(os.path.dirname(__file__), "..")
-    src = open(os.path.join(root, "contracts", "mixer", "PrivacyMixerV6.slx"), encoding="utf-8").read()
-    assert "Contract::new" not in src
-    assert ".call(" not in src
-    assert ".delegate(" not in src
-    assert "get_contract_hash().to_bytes()" in src
-    assert "RistrettoPoint::H" in src
-    assert "EMODE_SCALE: u128 = 1000000000u128" in src
-    # Deposit must not take Address
-    m = re.search(r"^entry\s+deposit\s*\(([^)]*)\)", src, re.MULTILINE)
-    assert m and "Address" not in m.group(1) and "RistrettoPoint" in m.group(1)
+    raw = open(os.path.join(root, "contracts", "mixer", "PrivacyMixerV6.slx"), encoding="utf-8").read()
+    code = "\n".join(line.split("//")[0] for line in raw.splitlines())
+    assert "Contract::new" not in code
+    assert ".call(" not in code
+    assert ".delegate(" not in code
+    assert "get_contract_hash().to_bytes()" in code
+    assert "RistrettoPoint::H" in code
+    assert "add(RistrettoPoint::identity())" in code
+    assert "c0_canon: bytes = c.to_bytes()" in code
+    assert "c.to_bytes() == c0_canon" in code
+    assert "EMODE_SCALE: u128 = 1000000000u128" in code
+    # Deposit must take ONLY bytes (no Address, no per-note delay leak)
+    m = re.search(r"^entry\s+deposit\s*\(([^)]*)\)", raw, re.MULTILINE)
+    assert m and "Address" not in m.group(1) and "bytes" in m.group(1) and "delay" not in m.group(1)
     # ABI parity check
     abi = json.load(open(os.path.join(root, "abi", "PrivacyMixerV6.abi.json"), encoding="utf-8"))
     names = {e["name"] for e in abi["data"]}
-    assert {"deposit", "release", "emergency_exit", "raise_alarm", "claim_fees"} <= names
+    assert {"deposit", "release", "emergency_exit", "raise_alarm", "claim_fees", "set_cooldown"} <= names
+
+
+def test_v6_live_silex_vm_end_to_end():
+    """Execute PrivacyMixerV6.1 live on the real XELIS v1.25.0 Silex VM when
+    silex-cli v1.1.0 is installed locally (skipped gracefully on CI v1.0.0)."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    import blake3
+    from xvault import crypto
+    from xvault.mixer_v6 import (
+        DENOM_0, keygen, scalar_encode, sign_ring,
+        val_array, val_bytes, val_u8, val_u64,
+    )
+
+    cli = os.environ.get("SILEX_CLI_V110", "")
+    if not cli:
+        cand = os.path.expanduser("~/.local/bin/silex-cli-v1.1.0")
+        cli = cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else (shutil.which("silex-cli") or "")
+    if not cli:
+        pytest.skip("silex-cli v1.1.0 not installed")
+    probe = subprocess.run([cli, "--help"], capture_output=True, text=True)
+    if "run" not in probe.stdout:
+        pytest.skip("installed silex-cli lacks `run` subcommand")
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    orig_slx = open(os.path.join(root, "contracts", "mixer", "PrivacyMixerV6.slx"), encoding="utf-8").read()
+    # Temporary shim for silex-cli v1.1.0 JSON arg parser (lacks opaque Address input)
+    harness_src = orig_slx.replace(
+        "    recipient: Address,\n    relayer_fee: u64,\n    not_before_topo: u64\n) -> u64 {\n    let s: Storage = Storage::new()",
+        "    recipient_raw: bytes,\n    relayer_fee: u64,\n    not_before_topo: u64\n) -> u64 {\n    let recipient: Address = Address::from_bytes(recipient_raw)\n    let s: Storage = Storage::new()",
+    )
+    assert harness_src != orig_slx
+
+    _, alice_pk = keygen()
+    _, bob_pk = keygen()
+    _, rel_pk = keygen()
+    alice_addr = crypto.address_from_bytes(b"\x00" + alice_pk + b"\x00", mainnet=False)
+    bob_addr = crypto.address_from_bytes(b"\x00" + bob_pk + b"\x00", mainnet=False)
+    rel_addr = crypto.address_from_bytes(b"\x00" + rel_pk + b"\x00", mainnet=False)
+    alice_bytes = crypto.address_to_bytes(alice_addr)
+    bob_bytes = crypto.address_to_bytes(bob_addr)
+    zero_asset = "0" * 64
+
+    def run_vm(slx_path, fix_path, exe_path, entry_id, args, caller_addr, deposits=None):
+        exec_obj = {"caller": caller_addr}
+        if deposits:
+            exec_obj["deposits"] = {k: {"public": v} for k, v in deposits.items()}
+        open(exe_path, "w", encoding="utf-8").write(json.dumps(exec_obj))
+        cmd = [cli, "run", "--fixture", fix_path, "--execution", exe_path, "--gas-limit", "50000000", slx_path, "-e", str(entry_id)]
+        cmd.extend(json.dumps(a) if isinstance(a, dict) else str(a) for a in args)
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def write_fixture(fix_path, chash_hex, notes_list, topo, spent_kis=None):
+        data = [
+            {"key": {"type": "string", "value": "pz"}, "value": {"type": "boolean", "value": False}},
+            {"key": {"type": "string", "value": "em"}, "value": {"type": "boolean", "value": False}},
+            {"key": {"type": "string", "value": "fb"}, "value": {"type": "u64", "value": "30"}},
+            {"key": {"type": "string", "value": "fo"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "cd"}, "value": {"type": "u64", "value": "120"}},
+            {"key": {"type": "string", "value": "pd"}, "value": {"type": "u64", "value": str(len(notes_list) * DENOM_0)}},
+            {"key": {"type": "string", "value": "td"}, "value": {"type": "u64", "value": str(len(notes_list) * DENOM_0)}},
+            {"key": {"type": "string", "value": "tr"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "bp"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "ni"}, "value": {"type": "u64", "value": str(len(notes_list))}},
+            {"key": {"type": "string", "value": "ns"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "cnt:0"}, "value": {"type": "u64", "value": str(len(notes_list))}},
+            {"key": {"type": "string", "value": "cnt:1"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "cnt:2"}, "value": {"type": "u64", "value": "0"}},
+            {"key": {"type": "string", "value": "cnt:3"}, "value": {"type": "u64", "value": "0"}},
+        ]
+        for i, (_, pk) in enumerate(notes_list):
+            data.append({"key": {"type": "string", "value": f"pk:0:{i}"}, "value": {"type": "bytes", "value": list(pk)}})
+            data.append({"key": {"type": "string", "value": f"u:0:{i}"}, "value": {"type": "u64", "value": "220"}})
+            data.append({"key": {"type": "string", "value": f"pks:{blake3.blake3(pk).hexdigest()}"}, "value": {"type": "boolean", "value": True}})
+        for ki_b in (spent_kis or []):
+            data.append({"key": {"type": "string", "value": f"ki:{blake3.blake3(ki_b).hexdigest()}"}, "value": {"type": "boolean", "value": True}})
+        open(fix_path, "w", encoding="utf-8").write(json.dumps({
+            "mainnet": False, "topoheight": topo,
+            "accounts": {
+                alice_addr: {"balances": {zero_asset: 100_000_000_000}},
+                rel_addr: {"balances": {zero_asset: 10_000_000_000}},
+                bob_addr: {"balances": {zero_asset: 0}},
+            },
+            "contracts": {chash_hex: {"balances": {zero_asset: len(notes_list) * DENOM_0}, "data": data}},
+        }))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        slx = os.path.join(tmp, "h.slx")
+        fix = os.path.join(tmp, "f.json")
+        exe = os.path.join(tmp, "e.json")
+        open(slx, "w", encoding="utf-8").write(harness_src)
+        open(fix, "w", encoding="utf-8").write(json.dumps({
+            "mainnet": False, "topoheight": 100,
+            "accounts": {alice_addr: {"balances": {zero_asset: 100_000_000_000}}},
+        }))
+        r0 = run_vm(slx, fix, exe, 11, [val_bytes(keygen()[1])], alice_addr, {zero_asset: DENOM_0})
+        chash_hex = r0.stdout.splitlines()[0].split()[-1]
+        chash = bytes.fromhex(chash_hex)
+
+        notes = [keygen() for _ in range(4)]
+        write_fixture(fix, chash_hex, notes, topo=100)
+        assert "Failed to decompress" in run_vm(slx, fix, exe, 11, [val_bytes(b"\xff" * 32)], alice_addr, {zero_asset: DENOM_0}).stderr
+        assert "duppk" in run_vm(slx, fix, exe, 11, [val_bytes(notes[0][1])], alice_addr, {zero_asset: DENOM_0}).stderr
+
+        write_fixture(fix, chash_hex, notes, topo=225)
+        rfee = 1_000_000
+        nbf = 220
+        sig = sign_ring(chash, 0, bob_bytes, [0, 1, 2, 3], [n[1] for n in notes], 2, notes[2][0], rfee, nbf)
+        base = [
+            val_u8(0), val_array([val_u64(i) for i in range(4)]),
+            val_bytes(sig.key_image), val_bytes(sig.c0),
+            val_array([val_bytes(rb) for rb in sig.responses]),
+            val_bytes(bob_bytes), val_u64(rfee), val_u64(nbf),
+        ]
+        ok = run_vm(slx, fix, exe, 12, base, rel_addr)
+        assert ok.returncode == 0 and ok.stdout.strip().splitlines()[-1] == "98700000"
+
+        for idx, val, err in [
+            (5, val_bytes(alice_bytes), "badproof"),
+            (6, val_u64(rfee + 1), "badproof"),
+            (7, val_u64(nbf - 1), "badproof"),
+            (3, val_bytes(scalar_encode(123456789)), "badproof"),
+            (1, val_array([val_u64(i) for i in [1, 0, 2, 3]]), "ringorder"),
+        ]:
+            t = list(base)
+            t[idx] = val
+            bad = run_vm(slx, fix, exe, 12, t, rel_addr)
+            assert bad.returncode != 0 and err in bad.stderr
+
+        write_fixture(fix, chash_hex, notes, topo=225, spent_kis=[sig.key_image])
+        rep = run_vm(slx, fix, exe, 12, base, rel_addr)
+        assert rep.returncode != 0 and "spent" in rep.stderr
 
 
 # ---------------------------------------------------------------------------

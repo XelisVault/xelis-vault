@@ -1,23 +1,19 @@
 {
   "data": [
     {
-      "entry_id": 10,
+      "entry_id": 11,
       "name": "deposit",
       "outputs": "u64",
       "params": [
         {
           "name": "pubkey",
-          "type": "RistrettoPoint"
-        },
-        {
-          "name": "delay",
-          "type": "u64"
+          "type": "bytes"
         }
       ],
       "type": "entry"
     },
     {
-      "entry_id": 11,
+      "entry_id": 12,
       "name": "release",
       "outputs": "u64",
       "params": [
@@ -31,53 +27,61 @@
         },
         {
           "name": "key_image",
-          "type": "RistrettoPoint"
+          "type": "bytes"
         },
         {
           "name": "c0",
-          "type": "Scalar"
+          "type": "bytes"
         },
         {
           "name": "responses",
-          "type": "Scalar[]"
+          "type": "bytes[]"
         },
         {
           "name": "recipient",
           "type": "Address"
+        },
+        {
+          "name": "relayer_fee",
+          "type": "u64"
+        },
+        {
+          "name": "not_before_topo",
+          "type": "u64"
         }
       ],
       "type": "entry"
     },
     {
-      "entry_id": 12,
+      "entry_id": 13,
       "name": "pause",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 13,
+      "entry_id": 14,
       "name": "unpause",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 14,
+      "entry_id": 15,
       "name": "emergency_exit",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 15,
+      "entry_id": 16,
       "name": "raise_alarm",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 16,
+      "entry_id": 17,
       "name": "set_fee_bps",
       "outputs": "u64",
       "params": [
@@ -89,19 +93,19 @@
       "type": "entry"
     },
     {
-      "entry_id": 17,
-      "name": "set_bounty",
+      "entry_id": 18,
+      "name": "set_cooldown",
       "outputs": "u64",
       "params": [
         {
-          "name": "bounty",
+          "name": "topos",
           "type": "u64"
         }
       ],
       "type": "entry"
     },
     {
-      "entry_id": 18,
+      "entry_id": 19,
       "name": "set_fee_recipient",
       "outputs": "u64",
       "params": [
@@ -113,7 +117,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 19,
+      "entry_id": 20,
       "name": "claim_fees",
       "outputs": "u64",
       "params": [
@@ -125,7 +129,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 20,
+      "entry_id": 21,
       "name": "propose_owner",
       "outputs": "u64",
       "params": [
@@ -137,14 +141,14 @@
       "type": "entry"
     },
     {
-      "entry_id": 21,
+      "entry_id": 22,
       "name": "accept_owner",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 22,
+      "entry_id": 23,
       "name": "renounce_ownership",
       "outputs": "u64",
       "params": [],
