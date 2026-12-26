@@ -112,7 +112,12 @@ class RelayerBackend:
         wallet_url: str,
         wallet_auth: Optional[Tuple[str, str]],
         daemon_urls: List[str],
+        network: str = "mainnet",
     ) -> None:
+        if network not in ("devnet", "testnet", "mainnet"):
+            raise ValueError("invalid MIXER_NETWORK")
+        self.network = network
+        self.pending = {}
         self.contract = contract.lower()
         self.contract_bytes = bytes.fromhex(self.contract)
         self.wallet_url = wallet_url
@@ -142,9 +147,11 @@ class RelayerBackend:
 
         online, wallet_topo = self._wallet_sync_status()
         lag = (daemon_topo - wallet_topo) if (wallet_topo is not None and daemon_topo > 0) else 999999
-        if online and lag <= max_lag:
+        if online and abs(lag) <= max_lag:
             return True, wallet_topo
 
+        if self.network != "mainnet":
+            return False, wallet_topo
         with self._restart_lock:
             now = time.monotonic()
             if now - self._last_restart_ts < 30.0:
@@ -315,8 +322,10 @@ class RelayerBackend:
             raise ValueError(f"relayer_fee must be in [{min_fee}, {MAX_RELAYER_FEE}] for k={k}")
 
         info = self.daemon_rpc("get_info")
-        if info.get("network") != "mainnet":
-            raise ValueError("daemon is not mainnet")
+        if info.get("network") != self.network or self.wallet_rpc("get_network") != self.network:
+            raise ValueError("wallet or daemon network mismatch")
+        if crypto.address_network(recipient) != ("mainnet" if self.network == "mainnet" else "testnet"):
+            raise ValueError("recipient network mismatch")
         now_topo = int(info["topoheight"])
         if now_topo < not_before_topo:
             raise ValueError("not_before_topo not reached yet")
@@ -368,7 +377,17 @@ class RelayerBackend:
             val_u64(not_before_topo),
         ]
         with self.submit_lock:
-            self.ensure_wallet_synced(now_topo)
+            online, topo = self.ensure_wallet_synced(now_topo)
+            if not online or topo is None or abs(now_topo - topo) > 40:
+                raise ValueError("wallet not synchronized")
+            now = time.monotonic()
+            self.pending = {key: expiry for key, expiry in self.pending.items() if expiry > now}
+            if ki_hash in self.pending or self.read_key(f"ki:{ki_hash}"):
+                raise ValueError("key_image pending or spent")
+            if self.wallet_rpc("get_address") == recipient:
+                raise ValueError("self-release earns no bounty")
+            # A timeout may happen after broadcast. Suppress immediate duplicates.
+            self.pending[ki_hash] = now + 120
             tx_res = self.wallet_rpc("build_transaction", {
                 "invoke_contract": {
                     "contract": self.contract,
@@ -474,7 +493,10 @@ def main() -> None:
     bind_port = int(os.environ.get("BIND_PORT", "8765"))
     allowed_origin = os.environ.get("ALLOWED_ORIGIN", "*").strip()
 
-    backend = RelayerBackend(contract, wallet_url, wallet_auth, daemon_urls)
+    network = os.environ.get("MIXER_NETWORK", "mainnet")
+    if network != "mainnet" and not os.environ.get("DAEMON_URLS", "").strip():
+        raise SystemExit("Set DAEMON_URLS explicitly for non-mainnet operation")
+    backend = RelayerBackend(contract, wallet_url, wallet_auth, daemon_urls, network)
     limiter = RateLimiter(RATE_LIMIT_BURST, RATE_LIMIT_WINDOW_S)
 
     def _watchdog_loop() -> None:

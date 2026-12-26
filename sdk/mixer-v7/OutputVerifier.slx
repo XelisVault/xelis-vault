@@ -1,0 +1,33 @@
+// Stateless V7 integration harness. Never fund this contract.
+// Context is supplied by the test runner. A spend must reconstruct it from state.
+fn point(raw: bytes) -> RistrettoPoint {
+    require(raw.len() == 32u32, "length")
+    let p: RistrettoPoint = RistrettoPoint::from_bytes(raw).add(RistrettoPoint::identity())
+    require(!p.is_identity(), "identity")
+    return p
+}
+
+entry verify_output(network: bytes, contract_id: bytes, spend: bytes, pos: u8,
+    dest: bytes, sender: bytes, cm: bytes, dh: bytes, sh: bytes,
+    validity: CiphertextValidityProof, proof: RangeProof) -> u64 {
+    require(network.len() == 32u32 && contract_id.len() == 32u32 && spend.len() == 32u32, "context")
+    require(pos < 2u8, "position")
+    let d: RistrettoPoint = point(dest)
+    let s: RistrettoPoint = point(sender)
+    let c: RistrettoPoint = point(cm)
+    let h: RistrettoPoint = point(dh)
+    let k: RistrettoPoint = point(sh)
+    let t: Transcript = Transcript::new(b"XVMIX7:OUTPUT:V1")
+    t.append_message(b"network", network)
+    t.append_message(b"contract", contract_id)
+    t.append_message(b"spend", spend)
+    t.append_message(b"index", pos.to_be_bytes())
+    t.append_message(b"dest", d.to_bytes())
+    t.append_message(b"sender", s.to_bytes())
+    t.append_message(b"C", c.to_bytes())
+    t.append_message(b"D", h.to_bytes())
+    t.append_message(b"S", k.to_bytes())
+    require(validity.verify(c, d, s, h, k, t), "ciphertext")
+    require(proof.verify_single(c, t, 64u8), "range")
+    return 0
+}
