@@ -1,0 +1,147 @@
+"""Destructive integration tests for a funded, disposable localhost devnet only."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlparse
+
+from mixer_relayer import (RelayerBackend, ZERO_ASSET, crypto, rpc_val_bytes,
+                           val_addr, val_array, val_u8, val_u64)
+from xvault.mixer_v6 import keygen, sign_ring
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK = ROOT / "sdk/mixer-v7"
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def wait_for(probe, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.35)
+    raise TimeoutError("devnet did not reach expected state")
+
+
+def local_rpc(name):
+    url = os.environ[name]
+    parsed = urlparse(url)
+    check(parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+          and not parsed.username and parsed.path == "/json_rpc", "localhost RPC required")
+    return url
+
+
+def devnet(tmp):
+    check(os.environ.get("MIXER_NETWORK") == "devnet", "set MIXER_NETWORK=devnet")
+    auth = (os.environ["RELAYER_RPC_USER"], os.environ["RELAYER_RPC_PASS"])
+    backend = RelayerBackend("00"*32, local_rpc("RELAYER_RPC_URL"), auth,
+                             [local_rpc("DAEMON_URLS")], "devnet")
+    node, wallet = backend.daemon_rpc, backend.wallet_rpc
+
+    def guard():
+        check(node("get_info")["network"] == wallet("get_network") == "devnet",
+              "devnet required")
+
+    def send(**action):
+        guard()
+        return wallet("build_transaction", dict(**action, broadcast=True, tx_as_hex=False),
+                      timeout=60)["hash"]
+
+    def logs(tx, expected=None):
+        def read():
+            try:
+                return node("get_contract_logs", {"caller": tx})
+            except RuntimeError:
+                return None
+        events = wait_for(read)
+        errors = [e["value"]["err"]["message"] for e in events if e["type"] == "exit_error"]
+        transfers = [e["value"]["amount"] for e in events if e["type"] == "transfer"]
+        if expected:
+            check(errors == [expected] and not transfers, "unexpected failed transaction")
+        else:
+            check(not errors and {"type": "exit_code", "value": 0} in events,
+                  "contract execution failed")
+        return transfers
+
+    def deploy(path, constructor):
+        module = tmp / (path.stem + ".slxc")
+        subprocess.run([os.environ.get("SILEX_CLI", "silex-cli"), "compile",
+                        path, "-o", module], check=True)
+        tx = send(deploy_contract=dict(contract=module.read_bytes().hex(),
+                  invoke=dict(max_gas=10000000, deposits={}) if constructor else None))
+        if constructor:
+            logs(tx)
+        else:
+            def deployed():
+                try:
+                    return node("get_contract_module", {"contract": tx})["data"]["module"]
+                except RuntimeError:
+                    return None
+            wait_for(deployed)
+        return tx, module
+
+    def invoke(contract, entry, params, amount=0, expected=None):
+        deposits = {ZERO_ASSET: {"amount": amount}} if amount else {}
+        tx = send(invoke_contract=dict(contract=contract, entry_id=entry,
+                  parameters=params, deposits=deposits, max_gas=10000000, permission="none"))
+        return logs(tx, expected)
+
+    guard()
+    genesis = node("get_block_at_topoheight", {"topoheight": 0})["hash"]
+    v7, module = deploy(SDK / "OutputVerifier.slx", False)
+    subprocess.run(["cargo", "run", "--locked", "--example", "check_output",
+                    "--", module, genesis, v7, tmp], cwd=SDK, check=True)
+    fixtures = sorted(tmp.glob("*.json"))
+    check(len(fixtures) == 7, "missing proof fixtures")
+    for fixture in fixtures:
+        params = json.loads(fixture.read_text())
+        check(params[0]["value"] == genesis and params[1]["value"] == v7, "wrong context")
+        invoke(v7, 1, params)
+    params[2]["value"] = "77"*32
+    invoke(v7, 1, params, expected="ciphertext")
+    print("V7 verifier accepted seven outputs and rejected a changed context")
+
+    v6, _ = deploy(ROOT / "contracts/mixer/PrivacyMixerV6.slx", True)
+    backend = RelayerBackend(v6, backend.wallet_url, auth, backend.daemon_urls, "devnet")
+    keys = [keygen() for _ in range(4)]
+    for _, pk in keys:
+        invoke(v6, 11, [rpc_val_bytes(pk)], 100000000)
+    check(backend.read_key("cnt:0") == 4, "wrong deposit count")
+    unlock = backend.read_key("u:0:3")
+    wait_for(lambda: node("get_info")["topoheight"] >= unlock, timeout=900)
+    recipient = crypto.address_from_bytes(bytes([0]) + keygen()[1] + bytes([0]), False)
+    indices = list(range(4))
+    sig = sign_ring(bytes.fromhex(v6), 0, crypto.address_to_bytes(recipient),
+                    indices, [p for _, p in keys], 0, keys[0][0], 4000000)
+    proof = dict(denom_idx=0, ring_indices=indices, recipient=recipient,
+                 responses=[r.hex() for r in sig.responses], c0=sig.c0.hex(),
+                 key_image=sig.key_image.hex(), relayer_fee=4000000, not_before_topo=0)
+    guard()
+    paid = logs(backend.relay(proof)["tx_hash"])
+    check(sorted(paid) == [4000000, 95700000], "incorrect split")
+    try:
+        backend.relay(proof)
+    except ValueError as exc:
+        check("already spent" in str(exc), "unexpected relay error")
+    else:
+        raise RuntimeError("relay accepted duplicate")
+    params = [val_u8(0), val_array([val_u64(i) for i in indices]),
+              rpc_val_bytes(sig.key_image), rpc_val_bytes(sig.c0),
+              val_array([rpc_val_bytes(r) for r in sig.responses]),
+              val_addr(recipient), val_u64(4000000), val_u64(0)]
+    invoke(v6, 12, params, expected="spent")
+    check(backend.read_key("ns") == 1 and backend.read_key("bp") == 4000000,
+          "incorrect spend or bounty count")
+    print("V6 deposits, release, bounty and duplicate rejection passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        devnet(Path(directory))

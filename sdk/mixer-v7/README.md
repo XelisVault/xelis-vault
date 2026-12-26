@@ -54,3 +54,26 @@ it as a pool. Wallet arithmetic accepts exact positive amounts through the
 supply limit with eight decimals. A deployment still needs explicit minimums,
 fee rules and a strategy for small change. Public funding and withdrawal
 amounts can be correlated even if internal amounts are encrypted.
+
+## Local chain regression suite
+
+Run only with an isolated, disposable XELIS devnet and a funded devnet wallet.
+The test broadcasts real local transactions, burns deployment fees, sends
+test funds to an ephemeral recipient and leaves three test notes unclaimed.
+Use fresh chain data and at least 10 devnet XEL. Keep P2P disabled.
+Install the Python SDK dependencies, Cargo and silex-cli. Set MIXER_NETWORK
+to devnet, DAEMON_URLS and RELAYER_RPC_URL to the respective single
+http://127.0.0.1:PORT/json_rpc endpoints, and RELAYER_RPC_USER and
+RELAYER_RPC_PASS to temporary wallet RPC credentials. SILEX_CLI can specify
+the compiler path. Run from the repository root with:
+
+```sh
+python3 scripts/mixer_devnet.py
+```
+
+The script compiles and deploys a fresh V7 verifier, generates seven public
+test vectors, checks their successful execution, and changes the spend digest
+to verify rejection. It then deploys **V6**, makes four deposits, waits for
+unlock and checks a relayed release, fee and rejection of the same proof at
+both the relay and contract. The V7 verifier never receives funds. Test
+vectors use known amounts and ephemeral keys. Never use them for real notes.

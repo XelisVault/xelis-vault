@@ -28,7 +28,10 @@ fn main() {
     let genesis = hex::decode(&args[2]).unwrap().try_into().unwrap();
     let ctx = Context {
         genesis,
-        contract: [2; 32],
+        contract: args
+            .get(3)
+            .map(|id| hex::decode(id).unwrap().try_into().unwrap())
+            .unwrap_or([2; 32]),
         spend_digest: [3; 32],
         index: 0,
     };
@@ -86,6 +89,10 @@ fn main() {
             } else {
                 assert!(result.is_err())
             }
+        }
+        if let Some(dir) = args.get(4) {
+            let path = std::path::Path::new(dir).join(format!("{amount}.json"));
+            std::fs::write(path, serde_json::to_vec(&params).unwrap()).unwrap();
         }
         println!("atomic {amount}: 7 XVM checks passed");
     }
