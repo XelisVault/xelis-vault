@@ -65,6 +65,9 @@ try:
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("blake3 package is required for mixer_relayer.py") from exc
 
+# Mainnet emergency rescue at topoheight 10666922. Do not rely on cached RPC
+# responses for this deployment. A zero-share release can consume the note.
+RETIRED_V6 = "6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8"
 ZERO_ASSET = "0" * 64
 RATE_LIMIT_BURST = 10
 RATE_LIMIT_WINDOW_S = 60.0
@@ -249,6 +252,8 @@ class RelayerBackend:
             return None
 
     def health(self) -> Dict[str, Any]:
+        if self.contract == RETIRED_V6:
+            return {"status": "retired", "contract": self.contract, "emode": True}
         info = self.daemon_rpc("get_info")
         daemon_topo = int(info.get("topoheight") or 0)
         rel_addr = self.wallet_rpc("get_address")
@@ -296,6 +301,8 @@ class RelayerBackend:
         }
 
     def relay(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.contract == RETIRED_V6:
+            raise ValueError("V6.1 retired after emergency rescue")
         denom_idx = int(payload["denom_idx"])
         ring_indices = [int(i) for i in payload["ring_indices"]]
         ki_bytes = bytes.fromhex(str(payload["key_image"]))
@@ -330,10 +337,11 @@ class RelayerBackend:
         if now_topo < not_before_topo:
             raise ValueError("not_before_topo not reached yet")
 
-        emode = bool(self.read_key("em") or False)
+        if self.read_key("em") is not False:
+            raise ValueError("emergency mode active or unknown")
         count = int(self.read_key(f"cnt:{denom_idx}") or 0)
         stale_escape = False
-        if k < MIN_RING_SIZE and not emode:
+        if k < MIN_RING_SIZE:
             if count < MIN_RING_SIZE:
                 stale_escape = True
             else:
@@ -348,10 +356,9 @@ class RelayerBackend:
             if idx < 0 or idx >= count:
                 raise ValueError(f"ring index out of range: {idx}")
             unlock = int(self.read_key(f"u:{denom_idx}:{idx}") or 0)
-            if not emode:
-                req_topo = unlock + STALE_POOL_ESCAPE_TOPOS if stale_escape else unlock
-                if now_topo < req_topo:
-                    raise ValueError(f"note {idx} still locked until topo {req_topo}")
+            req_topo = unlock + STALE_POOL_ESCAPE_TOPOS if stale_escape else unlock
+            if now_topo < req_topo:
+                raise ValueError(f"note {idx} still locked until topo {req_topo}")
             pk = self.read_key(f"pk:{denom_idx}:{idx}")
             if not isinstance(pk, (bytes, bytearray)) or len(pk) != 32:
                 raise ValueError(f"missing pubkey for index {idx}")
@@ -384,6 +391,8 @@ class RelayerBackend:
             self.pending = {key: expiry for key, expiry in self.pending.items() if expiry > now}
             if ki_hash in self.pending or self.read_key(f"ki:{ki_hash}"):
                 raise ValueError("key_image pending or spent")
+            if self.read_key("em") is not False:
+                raise ValueError("emergency mode active or unknown")
             if self.wallet_rpc("get_address") == recipient:
                 raise ValueError("self-release earns no bounty")
             # A timeout may happen after broadcast. Suppress immediate duplicates.

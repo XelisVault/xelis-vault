@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from mixer_relayer import RelayerBackend, crypto
+from mixer_relayer import RETIRED_V6, RelayerBackend, crypto
 from xvault.mixer_v6 import keygen, sign_ring
 
 
@@ -21,7 +21,7 @@ class RelayTests(unittest.TestCase):
                           responses=[r.hex() for r in sig.responses], c0=sig.c0.hex(),
                           key_image=sig.key_image.hex(), relayer_fee=4000000, not_before_topo=0)
         backend.daemon_rpc = Mock(return_value=dict(network="devnet", topoheight=500))
-        state = {"cnt:0":4, **{f"pk:0:{i}":p for i, (_, p) in enumerate(keys)}}
+        state = {"em":False, "cnt:0":4, **{f"pk:0:{i}":p for i, (_, p) in enumerate(keys)}}
         backend.read_key = state.get
         self.wallet = dict(get_network="devnet", get_address="other", is_online=True,
                            get_topoheight=500, build_transaction={"hash":"ef"*32})
@@ -29,6 +29,19 @@ class RelayTests(unittest.TestCase):
 
     def broadcasts(self):
         return sum(c.args[0]=="build_transaction" for c in self.backend.wallet_rpc.call_args_list)
+
+    def test_retired_contract(self):
+        backend = RelayerBackend(RETIRED_V6, "", None, [])
+        self.assertEqual(backend.health()["status"], "retired")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            backend.relay({})
+
+    def test_emergency_or_unknown(self):
+        for state in (True, None):
+            self.backend.read_key = Mock(return_value=state)
+            with self.assertRaisesRegex(ValueError, "emergency"):
+                self.backend.relay(self.proof)
+        self.assertEqual(self.broadcasts(), 0)
 
     def test_race(self):
         def attempt(_):

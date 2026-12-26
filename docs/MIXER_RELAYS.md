@@ -1,5 +1,9 @@
 # Running a V6.1 relay
 
+The original mainnet V6.1 deployment is retired following the rescue at
+topoheight 10666922. The relay rejects that contract before wallet access.
+Other deployments must report emergency mode as explicitly false.
+
 Run one instance of scripts/mixer_relayer.py per dedicated wallet. Install
 the Python SDK dependencies first. Set MIXER_NETWORK to devnet, testnet or
 mainnet (legacy default), MIXER_CONTRACT to the matching V6.1 deployment
