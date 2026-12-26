@@ -62,12 +62,14 @@ def devnet(tmp):
                 return None
         events = wait_for(read)
         errors = [e["value"]["err"]["message"] for e in events if e["type"] == "exit_error"]
-        transfers = [e["value"]["amount"] for e in events if e["type"] == "transfer"]
+        transfers = [(e["value"]["destination"], e["value"]["amount"],
+                      e["value"]["asset"], e["value"]["contract"])
+                     for e in events if e["type"] == "transfer"]
         if expected:
-            check(errors == [expected] and not transfers, "unexpected failed transaction")
+            check(errors == [expected] and not transfers, f"expected {expected}, got {errors}")
         else:
             check(not errors and {"type": "exit_code", "value": 0} in events,
-                  "contract execution failed")
+                  f"contract execution failed: {errors}")
         return transfers
 
     def deploy(path, constructor):
@@ -94,6 +96,43 @@ def devnet(tmp):
         return logs(tx, expected)
 
     guard()
+    ledger, _ = deploy(SDK / "DevnetLedger.slx", False)
+    def balance(expected):
+        value = node("get_contract_balance", {"contract": ledger, "asset": ZERO_ASSET})
+        check(int(value["data"]) == expected, "incorrect contract balance")
+
+    payer = wallet("get_address")
+    vectors = json.loads(subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "--example", "ledger_vectors", "--",
+         ledger, payer], cwd=SDK))
+    deposit, partial, full = (vectors[k] for k in ("deposit", "partial", "full"))
+    recipient = partial[2]["value"]["value"]["value"]
+    check(recipient != payer, "distinct recipient required")
+    invoke(ledger, 2, deposit, 12345677, "depositproof")
+    invoke(ledger, 2, deposit, 12345678)
+    invoke(ledger, 2, deposit, 12345678, "duplicate")
+    balance(12345678)
+    redirected = partial.copy()
+    redirected[2] = val_addr(payer)
+    invoke(ledger, 3, redirected, expected="spendproof")
+    invoke(ledger, 3, full, expected="sequence")
+    for pos, value, reason in [(3, 3000001, "spendproof"), (4, 100001, "spendproof"),
+                               (3, 12345679, "payout"), (4, 12345678, "fee")]:
+        changed = partial.copy()
+        changed[pos] = val_u64(value)
+        invoke(ledger, 3, changed, expected=reason)
+    balance(12345678)
+    paid = invoke(ledger, 3, partial)
+    check(sorted(paid) == sorted([(recipient, 3000000, ZERO_ASSET, ledger),
+                                  (payer, 100000, ZERO_ASSET, ledger)]), "partial split")
+    balance(9245678)
+    invoke(ledger, 3, partial, expected="sequence")
+    balance(9245678)
+    check(invoke(ledger, 3, full) == [(recipient, 9245678, ZERO_ASSET, ledger)], "wrong change")
+    invoke(ledger, 3, full, expected="spent")
+    balance(0)
+    print("Devnet ledger passed deposit binding, partial withdrawal, reward and final spend")
+
     genesis = node("get_block_at_topoheight", {"topoheight": 0})["hash"]
     v7, module = deploy(SDK / "OutputVerifier.slx", False)
     subprocess.run(["cargo", "run", "--locked", "--example", "check_output",
@@ -125,7 +164,8 @@ def devnet(tmp):
                  key_image=sig.key_image.hex(), relayer_fee=4000000, not_before_topo=0)
     guard()
     paid = logs(backend.relay(proof)["tx_hash"])
-    check(sorted(paid) == [4000000, 95700000], "incorrect split")
+    check(sorted(paid) == sorted([(recipient, 95700000, ZERO_ASSET, v6),
+                                  (payer, 4000000, ZERO_ASSET, v6)]), "incorrect split")
     try:
         backend.relay(proof)
     except ValueError as exc:

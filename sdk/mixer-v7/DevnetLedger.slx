@@ -1,0 +1,71 @@
+// Devnet accounting harness. Amounts and note references are public.
+// This is NOT a mixer. Never fund with real assets.
+fn local_caller() -> Address {
+    let a: Address = get_caller().expect("wallet")
+    require(!a.is_mainnet(), "testonly")
+    return a
+}
+
+fn note_key(pk: bytes) -> string {
+    return Hash::blake3(pk).to_hex()
+}
+
+entry deposit(pk: bytes, ct: Ciphertext, eq: CommitmentEqualityProof) -> u64 {
+    let caller: Address = local_caller()
+    let amount: u64 = get_deposit_for_asset(get_xelis_asset()).unwrap_or(0)
+    require(amount > 0u64, "empty")
+    require(pk.len() == 32u32, "length")
+    let p: RistrettoPoint = RistrettoPoint::from_bytes(pk).add(RistrettoPoint::identity())
+    require(!p.is_identity() && !ct.handle().is_identity() && !ct.commitment().is_identity(), "identity")
+    let id: string = note_key(p.to_bytes())
+    let s: Storage = Storage::new()
+    let used: bool = s.load("used:" + id).unwrap_or(false)
+    require(!used, "duplicate")
+    let t: Transcript = Transcript::new(b"XVTEST:DEPOSIT:1")
+    t.append_message(b"contract", get_contract_hash().to_bytes())
+    t.append_message(b"payer", caller.to_bytes())
+    let proof: BalanceProof = BalanceProof::new(amount, eq)
+    require(proof.verify(p, ct, t), "depositproof")
+    s.store("used:" + id, true)
+    s.store("ct:" + id, ct)
+    s.store("amount:" + id, amount)
+    s.store("seq:" + id, 0u64)
+    return 0
+}
+
+entry withdraw(pk: bytes, seq: u64, recipient: Address, payout: u64, bounty: u64, eq: CommitmentEqualityProof) -> u64 {
+    let caller: Address = local_caller()
+    require(!recipient.is_mainnet(), "network")
+    require(get_deposit_for_asset(get_xelis_asset()).unwrap_or(0u64) == 0u64, "unexpected")
+    require(pk.len() == 32u32, "length")
+    let p: RistrettoPoint = RistrettoPoint::from_bytes(pk).add(RistrettoPoint::identity())
+    let id: string = note_key(p.to_bytes())
+    let s: Storage = Storage::new()
+    let amount: u64 = s.load("amount:" + id).unwrap_or(0)
+    require(amount > 0u64, "spent")
+    let expected: u64 = s.load("seq:" + id).unwrap_or(0)
+    require(seq == expected, "sequence")
+    require(payout > 0u64 && payout <= amount, "payout")
+    require(bounty <= amount - payout, "fee")
+    let ct: Ciphertext = s.load("ct:" + id).expect("missing")
+    let t: Transcript = Transcript::new(b"XVTEST:WITHDRAW:1")
+    t.append_message(b"contract", get_contract_hash().to_bytes())
+    t.append_message(b"seq", seq.to_be_bytes())
+    t.append_message(b"recipient", recipient.to_bytes())
+    t.append_message(b"payout", payout.to_be_bytes())
+    t.append_message(b"bounty", bounty.to_be_bytes())
+    let proof: BalanceProof = BalanceProof::new(amount, eq)
+    require(proof.verify(p, ct, t), "spendproof")
+    let remainder: u64 = amount - payout - bounty
+    s.store("amount:" + id, remainder)
+    s.store("seq:" + id, seq + 1u64)
+    if remainder > 0u64 {
+        ct.sub(payout + bounty)
+        s.store("ct:" + id, ct)
+    }
+    require(transfer(recipient, payout, get_xelis_asset()), "pay")
+    if bounty > 0u64 {
+        require(transfer(caller, bounty, get_xelis_asset()), "reward")
+    }
+    return 0
+}

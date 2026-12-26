@@ -60,7 +60,7 @@ amounts can be correlated even if internal amounts are encrypted.
 Run only with an isolated, disposable XELIS devnet and a funded devnet wallet.
 The test broadcasts real local transactions, burns deployment fees, sends
 test funds to an ephemeral recipient and leaves three test notes unclaimed.
-Use fresh chain data and at least 10 devnet XEL. Keep P2P disabled.
+Use fresh chain data and at least 15 devnet XEL. Keep P2P disabled.
 Install the Python SDK dependencies, Cargo and silex-cli. Set MIXER_NETWORK
 to devnet, DAEMON_URLS and RELAYER_RPC_URL to the respective single
 http://127.0.0.1:PORT/json_rpc endpoints, and RELAYER_RPC_USER and
@@ -71,7 +71,23 @@ the compiler path. Run from the repository root with:
 python3 scripts/mixer_devnet.py
 ```
 
-The script compiles and deploys a fresh V7 verifier, generates seven public
+The script first deploys DevnetLedger.slx, a public accounting fixture
+that rejects mainnet callers. It checks a 0.12345678 XEL deposit against
+a native BalanceProof, spends 0.03 XEL plus a 0.001 XEL caller reward,
+then spends the remaining 0.09245678 XEL. It checks transfer destinations,
+asset, originating contract and actual balances. Negative cases cover
+wrong deposit amounts, duplicate keys, redirected recipients, modified
+fees, overdraws, incorrect sequence numbers and repeated withdrawals.
+
+The fixture uses the XELIS CommitmentEqualityProof JSON type as input
+to BalanceProof::new. The VM derives the claimed amount from the native
+deposit or stored balance. The current ciphertext is reduced by the public
+outflow and the next proof must verify against that updated ciphertext.
+The same key identifies every withdrawal. Both the amount and the reference
+are public. This fixture has no anonymity set, backup workflow or privately
+transferred change note. Keep it separate from production contracts.
+
+The script then compiles and deploys a fresh V7 verifier, generates seven public
 test vectors, checks their successful execution, and changes the spend digest
 to verify rejection. It then deploys **V6**, makes four deposits, waits for
 unlock and checks a relayed release, fee and rejection of the same proof at

@@ -1,0 +1,58 @@
+{
+  "data": [
+    {
+      "entry_id": 2,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "ct",
+          "type": "Ciphertext"
+        },
+        {
+          "name": "eq",
+          "type": "CommitmentEqualityProof"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 3,
+      "name": "withdraw",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "seq",
+          "type": "u64"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "payout",
+          "type": "u64"
+        },
+        {
+          "name": "bounty",
+          "type": "u64"
+        },
+        {
+          "name": "eq",
+          "type": "CommitmentEqualityProof"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}
