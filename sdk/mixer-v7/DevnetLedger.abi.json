@@ -1,0 +1,102 @@
+{
+  "data": [
+    {
+      "entry_id": 2,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "ct",
+          "type": "Ciphertext"
+        },
+        {
+          "name": "eq",
+          "type": "CommitmentEqualityProof"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 3,
+      "name": "move_note",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "next_pk",
+          "type": "bytes"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "payout",
+          "type": "u64"
+        },
+        {
+          "name": "bounty",
+          "type": "u64"
+        },
+        {
+          "name": "output",
+          "type": "Ciphertext"
+        },
+        {
+          "name": "sender_handle",
+          "type": "bytes"
+        },
+        {
+          "name": "eq",
+          "type": "CommitmentEqualityProof"
+        },
+        {
+          "name": "valid",
+          "type": "CiphertextValidityProof"
+        },
+        {
+          "name": "range",
+          "type": "RangeProof"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 4,
+      "name": "close_note",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "payout",
+          "type": "u64"
+        },
+        {
+          "name": "bounty",
+          "type": "u64"
+        },
+        {
+          "name": "eq",
+          "type": "CommitmentEqualityProof"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

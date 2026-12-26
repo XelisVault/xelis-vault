@@ -1,0 +1,138 @@
+// Devnet-only rehearsal for a five-note V6.1 snapshot with one prior spend.
+// The fixture trusts the deployer to load the checked public state exactly once.
+// No owner withdrawal, replacement of keys or fee collection.
+const MAX_RING_SIZE: u64 = 5
+
+hook constructor() -> u64 {
+    let source: Address = Transaction::current().unwrap().source()
+    require(!source.is_mainnet(), "testonly")
+    Storage::new().store("initializer", source)
+    return 0
+}
+
+fn spent_key(ki_bytes: bytes) -> string {
+    return "ki:" + Hash::blake3(ki_bytes).to_hex()
+}
+
+entry fund(keys: bytes[], old_image: bytes) -> u64 {
+    let s: Storage = Storage::new()
+    let who: Address = get_caller().expect("wallet")
+    let owner: Address = s.load("initializer").expect("uninitialized")
+    require(who == owner && !who.is_mainnet(), "testonly")
+    let sealed: bool = s.load("sealed").unwrap_or(false)
+    require(!sealed, "sealed")
+    require(keys.len() == 5u32, "count")
+    require(get_deposit_for_asset(get_xelis_asset()).unwrap_or(0u64) == 400000000u64, "reserve")
+    for i: u64 = 0; i < MAX_RING_SIZE; i += 1 {
+        let raw: bytes = keys[i as u32]
+        require(raw.len() == 32u32, "length")
+        let p: RistrettoPoint = RistrettoPoint::from_bytes(raw).add(RistrettoPoint::identity())
+        require(!p.is_identity(), "identity")
+        let pk: bytes = p.to_bytes()
+        let marker: string = "seen:" + Hash::blake3(pk).to_hex()
+        let seen: bool = s.load(marker).unwrap_or(false)
+        require(!seen, "duplicate")
+        s.store(marker, true)
+        s.store("pk:" + i.to_string(10u32), pk)
+    }
+    require(old_image.len() == 32u32, "length")
+    let prior: RistrettoPoint = RistrettoPoint::from_bytes(old_image).add(RistrettoPoint::identity())
+    require(!prior.is_identity(), "identity")
+    s.store(spent_key(prior.to_bytes()), true)
+    s.store("remaining", 4u64)
+    s.store("sealed", true)
+    return 0
+}
+
+// V6.1 release transcript with a fixed, complete ring and the new deployment ID.
+entry claim(key_image: bytes, c0: bytes, responses: bytes[], recipient: Address, relayer_fee: u64) -> u64 {
+    let caller: Address = get_caller().expect("wallet")
+    require(!caller.is_mainnet() && !recipient.is_mainnet(), "testonly")
+    let s: Storage = Storage::new()
+    let xel: Hash = get_xelis_asset()
+    require(get_deposit_for_asset(xel).unwrap_or(0u64) == 0u64, "unexpected")
+    let remaining: u64 = s.load("remaining").unwrap_or(0)
+    require(remaining > 0u64, "closed")
+    require(get_balance_for_asset(xel).unwrap_or(0u64) >= remaining * 100000000u64, "reserve")
+    require(relayer_fee <= 10000000u64, "highfee")
+    let denom_idx: u8 = 0
+    let not_before_topo: u64 = 0
+    let ring_len: u64 = MAX_RING_SIZE
+    require(responses.len() == 5u32, "badresp")
+    // Force FULL decompression of key_image and store canonical 32 bytes
+    require((key_image.len() as u64) == 32, "badki")
+    let ki_pt: RistrettoPoint = RistrettoPoint::from_bytes(key_image).add(RistrettoPoint::identity())
+    require(!ki_pt.is_identity(), "badki")
+    let ki_bytes: bytes = ki_pt.to_bytes()
+
+    // Validate canonical initial challenge scalar c0 (snapshot immutable bytes BEFORE loop
+    // to prevent XELIS VM Scalar aliasing when `c` is updated per ring step!)
+    require((c0.len() as u64) == 32, "badc0")
+    let c0_opt: optional<Scalar> = Scalar::from_bytes(c0)
+    require(c0_opt.is_some(), "badc0")
+    let c: Scalar = c0_opt.expect("guarded")
+    require(!c.is_zero(), "badc0")
+    let c0_canon: bytes = c.to_bytes()
+
+    let skey: string = spent_key(ki_bytes)
+    let is_spent: bool = s.load(skey).unwrap_or(false)
+    require(!is_spent, "spent")
+
+    let ring_pks: bytes[] = []
+    // Bind contract hash, domain, denomination, recipient, relayer_fee,
+    // not_before_topo, key_image, and canonically sorted ring members.
+    let t: Transcript = Transcript::new(b"XVMIX6:RING:V1")
+    t.append_message(b"contract", get_contract_hash().to_bytes())
+    t.append_message(b"denom", (denom_idx as u64).to_be_bytes())
+    t.append_message(b"rcpt", recipient.to_bytes())
+    t.append_message(b"rfee", relayer_fee.to_be_bytes())
+    t.append_message(b"nbf", not_before_topo.to_be_bytes())
+    t.append_message(b"ki", ki_bytes)
+
+    for i: u64 = 0; i < MAX_RING_SIZE; i += 1 {
+        let pk: bytes = s.load("pk:" + i.to_string(10u32)).expect("missing")
+        ring_pks.push(pk)
+        t.append_message(b"idx", i.to_be_bytes())
+        t.append_message(b"pk", pk)
+    }
+    // Challenge prefix anchored over the full ring + release parameters
+    let prefix_bytes: bytes = t.challenge_bytes(b"prefix", 32u32)
+
+    // Fixed-base DLEQ ring verification:
+    //   L_j = c_j * P_j + s_j * G   (using pj.mul_scalar(c).add_scalar(sj))
+    //   R_j = s_j * H   + c_j * I   (fresh I from ki_bytes each iteration)
+    //   c_{j+1} = Transcript("XVMIX6:STEP:V1", pfx, j, L_j, R_j).challenge_scalar("c")
+    for j: u64 = 0; j < MAX_RING_SIZE; j += 1 {
+        if j < ring_len {
+            let sj_bytes: bytes = responses[j as u32]
+            require((sj_bytes.len() as u64) == 32, "badresp")
+            let sj_opt: optional<Scalar> = Scalar::from_bytes(sj_bytes)
+            require(sj_opt.is_some(), "badresp")
+            let sj: Scalar = sj_opt.expect("guarded")
+
+            let pj: RistrettoPoint = RistrettoPoint::from_bytes(ring_pks[j as u32])
+            let lj: RistrettoPoint = pj.mul_scalar(c).add_scalar(sj)
+            let ki_j: RistrettoPoint = RistrettoPoint::from_bytes(ki_bytes)
+            let rj: RistrettoPoint = RistrettoPoint::H.mul_scalar(sj).add(ki_j.mul_scalar(c))
+
+            let step: Transcript = Transcript::new(b"XVMIX6:STEP:V1")
+            step.append_message(b"pfx", prefix_bytes)
+            step.append_message(b"j", j.to_be_bytes())
+            step.append_point(b"L", lj)
+            step.append_point(b"R", rj)
+            c = step.challenge_scalar(b"c")
+        }
+    }
+    // Canonical byte comparison against pre-loop immutable snapshot `c0_canon`
+    require(c.to_bytes() == c0_canon, "badproof")
+
+    // Consume key image nullifier (CEI: state first, transfers last)
+    s.store(skey, true)
+
+    s.store("remaining", remaining - 1u64)
+    require(transfer(recipient, 100000000u64 - relayer_fee, xel), "pay")
+    if relayer_fee > 0u64 {
+        require(transfer(caller, relayer_fee, xel), "reward")
+    }
+    return 0
+}

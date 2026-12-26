@@ -1,0 +1,20 @@
+[package]
+name = "xvault-mixer-v7"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+zeroize = "1.9"
+xelis_common = { git = "https://github.com/xelis-project/xelis-blockchain", rev = "db59b5c246ab0e40386d6c241dcd77f0aea84b10" }
+bulletproofs = { git = "https://github.com/xelis-project/bulletproofs", tag = "v5.3.0" }
+curve25519-dalek = { features = ["digest", "group", "rand_core", "serde", "ecdlp"], git = "https://github.com/xelis-project/curve25519-dalek", tag = "v5.0.2" }
+merlin = { git = "https://github.com/xelis-project/merlin", tag = "v4.1.0" }
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+silex-types = { git = "https://github.com/xelis-project/xelis-vm", tag = "v1.3.0" }
+xelis-vm = { git = "https://github.com/xelis-project/xelis-vm", tag = "v1.3.0" }
