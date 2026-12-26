@@ -59,8 +59,8 @@ amounts can be correlated even if internal amounts are encrypted.
 
 Run only with an isolated, disposable XELIS devnet and a funded devnet wallet.
 The test broadcasts real local transactions, burns deployment fees, sends
-test funds to an ephemeral recipient and leaves three test notes unclaimed.
-Use fresh chain data and at least 15 devnet XEL. Keep P2P disabled.
+test funds to an ephemeral recipient and rehearses four V6.1 claims.
+Use fresh chain data and at least 20 devnet XEL. Keep P2P disabled.
 Install the Python SDK dependencies, Cargo and silex-cli. Set MIXER_NETWORK
 to devnet, DAEMON_URLS and RELAYER_RPC_URL to the respective single
 http://127.0.0.1:PORT/json_rpc endpoints, and RELAYER_RPC_USER and
@@ -106,7 +106,34 @@ Keep this fixture separate from production contracts.
 
 The script then compiles and deploys a fresh V7 verifier, generates seven public
 test vectors, checks their successful execution, and changes the spend digest
-to verify rejection. It then deploys **V6**, makes four deposits, waits for
+to verify rejection. It then deploys **V6**, makes five deposits, waits for
 unlock and checks a relayed release, fee and rejection of the same proof at
 both the relay and contract. The V7 verifier never receives funds. Test
 vectors use known amounts and ephemeral keys. Never use them for real notes.
+
+## V6.1 migration rehearsal
+
+The last stage of scripts/mixer_devnet.py reproduces the five 1 XEL
+deposits, one withdrawal and 4.003 XEL rescue using disposable devnet
+keys. It funds a separate DevnetClaims contract with exactly 4 XEL.
+The 0.003 XEL surplus is excluded. No new V7 deposits finance old claims.
+
+The initializer supplies all five public keys in original order and the
+historical spent key image. The fixture trusts the initializer for this
+step. It seals that state once, with no administrator withdrawal. Each
+claim uses a fresh V6.1 signature for the claims contract over all five
+keys. A historical spend, old-contract signature, changed destination,
+changed fee, repeated funding or repeated claim must fail. A successful
+claim pays exactly 1 XEL total, including any signed relay fee. The test
+checks the reserve after every payment. The fixture rejects mainnet callers.
+
+Run `python3 scripts/check_mixer_migration.py` from the repository root to
+cross-check the public historical proof, spent marker and remaining liability
+with two mainnet RPC endpoints. The script emits a SHA-256 digest over the
+raw contract ID, five ordered public keys and historical image. It uses no
+wallet and signs nothing. A match is a point-in-time consistency check only.
+It cannot attest to custody of the rescued funds or identify note owners.
+
+A production claim process must bind the independently verified snapshot
+before funding, confirm custody and reserve availability, and prevent dual
+payment across deployments. Never request old note secrets from users.

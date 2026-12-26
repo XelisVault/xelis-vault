@@ -164,16 +164,16 @@ def devnet(tmp):
 
     v6, _ = deploy(ROOT / "contracts/mixer/PrivacyMixerV6.slx", True)
     backend = RelayerBackend(v6, backend.wallet_url, auth, backend.daemon_urls, "devnet")
-    keys = [keygen() for _ in range(4)]
+    keys = [keygen() for _ in range(5)]
     for _, pk in keys:
         invoke(v6, 11, [rpc_val_bytes(pk)], 100000000)
-    check(backend.read_key("cnt:0") == 4, "wrong deposit count")
-    unlock = backend.read_key("u:0:3")
+    check(backend.read_key("cnt:0") == 5, "wrong deposit count")
+    unlock = backend.read_key("u:0:4")
     wait_for(lambda: node("get_info")["topoheight"] >= unlock, timeout=900)
     recipient = crypto.address_from_bytes(bytes([0]) + keygen()[1] + bytes([0]), False)
     indices = list(range(4))
     sig = sign_ring(bytes.fromhex(v6), 0, crypto.address_to_bytes(recipient),
-                    indices, [p for _, p in keys], 0, keys[0][0], 4000000)
+                    indices, [p for _, p in keys[:4]], 0, keys[0][0], 4000000)
     proof = dict(denom_idx=0, ring_indices=indices, recipient=recipient,
                  responses=[r.hex() for r in sig.responses], c0=sig.c0.hex(),
                  key_image=sig.key_image.hex(), relayer_fee=4000000, not_before_topo=0)
@@ -195,6 +195,51 @@ def devnet(tmp):
     check(backend.read_key("ns") == 1 and backend.read_key("bp") == 4000000,
           "incorrect spend or bounty count")
     print("V6 deposits, release, bounty and duplicate rejection passed")
+
+    # Rehearse the observed V6.1 migration only with freshly created devnet notes.
+    check(backend.read_key("pd") == 400000000, "wrong liabilities")
+    check(invoke(v6, 24, [val_addr(payer), val_u64(400300000)]) ==
+          [(payer, 400300000, ZERO_ASSET, v6)], "unexpected rescue flow")
+    check(backend.read_key("em") and backend.read_key("pz"), "source still active")
+    snapshot = [backend.read_key(f"pk:0:{i}") for i in range(5)]
+    check(snapshot == [pk for _, pk in keys], "unexpected source keys")
+    from blake3 import blake3
+    check(backend.read_key("ki:" + blake3(sig.key_image).hexdigest()), "missing historical spend")
+    claims, _ = deploy(SDK / "DevnetClaims.slx", True)
+    def fund_args(public_keys):
+        return [val_array([rpc_val_bytes(pk) for pk in public_keys]), rpc_val_bytes(sig.key_image)]
+    funding = fund_args(snapshot)
+    invoke(claims, 2, funding, 399999999, "reserve")
+    invoke(claims, 2, fund_args(snapshot[:4] + [snapshot[0]]), 400000000, "duplicate")
+    invoke(claims, 2, funding, 400000000)
+    invoke(claims, 2, funding, expected="sealed")
+
+    def claim_args(index, target=claims, fee=0):
+        signed = sign_ring(bytes.fromhex(target), 0, crypto.address_to_bytes(recipient),
+                           list(range(5)), snapshot, index, keys[index][0], fee)
+        return [rpc_val_bytes(signed.key_image), rpc_val_bytes(signed.c0),
+                val_array([rpc_val_bytes(r) for r in signed.responses]),
+                val_addr(recipient), val_u64(fee)]
+
+    invoke(claims, 3, claim_args(0), expected="spent")
+    invoke(claims, 3, claim_args(1, v6), expected="badproof")
+    changed = claim_args(1)
+    changed[3] = val_addr(payer)
+    invoke(claims, 3, changed, expected="badproof")
+    changed = claim_args(1)
+    changed[4] = val_u64(1)
+    invoke(claims, 3, changed, expected="badproof")
+    for index in range(1,5):
+        fee = 4000000 if index == 1 else 0
+        args = claim_args(index, fee=fee)
+        expected = [(recipient, 100000000-fee, ZERO_ASSET, claims)]
+        if fee:
+            expected.append((payer, fee, ZERO_ASSET, claims))
+        check(sorted(invoke(claims, 3, args)) == sorted(expected), "incorrect claim payout")
+        invoke(claims, 3, args, expected="closed" if index == 4 else "spent")
+        reserve = node("get_contract_balance", {"contract": claims, "asset": ZERO_ASSET})
+        check(int(reserve["data"]) == (4-index)*100000000, "wrong remaining reserve")
+    print("V6.1 devnet migration passed four claims, historical spend exclusion and reserve checks")
 
 
 if __name__ == "__main__":

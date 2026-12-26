@@ -1,0 +1,50 @@
+{
+  "data": [
+    {
+      "entry_id": 2,
+      "name": "fund",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "keys",
+          "type": "bytes[]"
+        },
+        {
+          "name": "old_image",
+          "type": "bytes"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 3,
+      "name": "claim",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "key_image",
+          "type": "bytes"
+        },
+        {
+          "name": "c0",
+          "type": "bytes"
+        },
+        {
+          "name": "responses",
+          "type": "bytes[]"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "relayer_fee",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}
