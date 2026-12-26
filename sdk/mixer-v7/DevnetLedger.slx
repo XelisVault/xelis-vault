@@ -1,4 +1,4 @@
-// Devnet accounting harness. Amounts and note references are public.
+// Devnet accounting harness. Inputs and outputs are publicly linked.
 // This is NOT a mixer. Never fund with real assets.
 fn local_caller() -> Address {
     let a: Address = get_caller().expect("wallet")
@@ -28,44 +28,92 @@ entry deposit(pk: bytes, ct: Ciphertext, eq: CommitmentEqualityProof) -> u64 {
     require(proof.verify(p, ct, t), "depositproof")
     s.store("used:" + id, true)
     s.store("ct:" + id, ct)
-    s.store("amount:" + id, amount)
-    s.store("seq:" + id, 0u64)
+    s.store("live:" + id, true)
     return 0
 }
 
-entry withdraw(pk: bytes, seq: u64, recipient: Address, payout: u64, bounty: u64, eq: CommitmentEqualityProof) -> u64 {
+// Consume one note and create one encrypted output. Zero public out moves
+// the entire note to a new key. The chain still reveals the input-output link.
+entry move_note(pk: bytes, next_pk: bytes, recipient: Address, payout: u64,
+    bounty: u64, output: Ciphertext, sender_handle: bytes,
+    eq: CommitmentEqualityProof, valid: CiphertextValidityProof, range: RangeProof) -> u64 {
     let caller: Address = local_caller()
+    let xel: Hash = get_xelis_asset()
     require(!recipient.is_mainnet(), "network")
-    require(get_deposit_for_asset(get_xelis_asset()).unwrap_or(0u64) == 0u64, "unexpected")
+    require(get_deposit_for_asset(xel).unwrap_or(0u64) == 0u64, "unexpected")
+    require(pk.len() == 32u32 && next_pk.len() == 32u32 && sender_handle.len() == 32u32, "length")
+    let p: RistrettoPoint = RistrettoPoint::from_bytes(pk).add(RistrettoPoint::identity())
+    let d: RistrettoPoint = RistrettoPoint::from_bytes(next_pk).add(RistrettoPoint::identity())
+    let h: RistrettoPoint = RistrettoPoint::from_bytes(sender_handle).add(RistrettoPoint::identity())
+    let c: RistrettoPoint = output.commitment()
+    let k: RistrettoPoint = output.handle()
+    require(!p.is_identity() && !d.is_identity() && !h.is_identity() && !c.is_identity() && !k.is_identity(), "identity")
+    let id: string = note_key(p.to_bytes())
+    let next: string = note_key(d.to_bytes())
+    let s: Storage = Storage::new()
+    let live: bool = s.load("live:" + id).unwrap_or(false)
+    require(live, "spent")
+    let used: bool = s.load("used:" + next).unwrap_or(false)
+    require(!used, "duplicate")
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    require(payout <= balance, "payout")
+    require(bounty <= balance - payout, "fee")
+    let ct: Ciphertext = s.load("ct:" + id).expect("missing")
+    ct.sub(payout + bounty)
+    let t: Transcript = Transcript::new(b"XVTEST:MOVE:1")
+    t.append_message(b"contract", get_contract_hash().to_bytes())
+    t.append_message(b"recipient", recipient.to_bytes())
+    t.append_message(b"payout", payout.to_be_bytes())
+    t.append_message(b"bounty", bounty.to_be_bytes())
+    t.append_message(b"source", p.to_bytes())
+    t.append_message(b"remaining", ct.commitment().to_bytes())
+    t.append_message(b"handle", ct.handle().to_bytes())
+    t.append_message(b"dest", d.to_bytes())
+    t.append_message(b"C", c.to_bytes())
+    t.append_message(b"D", k.to_bytes())
+    t.append_message(b"S", h.to_bytes())
+    require(eq.verify(p, ct, c, t), "spendproof")
+    require(valid.verify(c, d, p, k, h, t), "validity")
+    require(range.verify_single(c, t, 64u8), "range")
+    s.store("live:" + id, false)
+    s.store("used:" + next, true)
+    s.store("live:" + next, true)
+    s.store("ct:" + next, output)
+    if payout > 0u64 {
+        require(transfer(recipient, payout, xel), "pay")
+    }
+    if bounty > 0u64 {
+        require(transfer(caller, bounty, xel), "reward")
+    }
+    return 0
+}
+
+entry close_note(pk: bytes, recipient: Address, payout: u64, bounty: u64, eq: CommitmentEqualityProof) -> u64 {
+    let caller: Address = local_caller()
+    let xel: Hash = get_xelis_asset()
+    require(!recipient.is_mainnet(), "network")
+    require(get_deposit_for_asset(xel).unwrap_or(0u64) == 0u64, "unexpected")
     require(pk.len() == 32u32, "length")
     let p: RistrettoPoint = RistrettoPoint::from_bytes(pk).add(RistrettoPoint::identity())
     let id: string = note_key(p.to_bytes())
     let s: Storage = Storage::new()
-    let amount: u64 = s.load("amount:" + id).unwrap_or(0)
-    require(amount > 0u64, "spent")
-    let expected: u64 = s.load("seq:" + id).unwrap_or(0)
-    require(seq == expected, "sequence")
-    require(payout > 0u64 && payout <= amount, "payout")
-    require(bounty <= amount - payout, "fee")
+    let live: bool = s.load("live:" + id).unwrap_or(false)
+    require(live, "spent")
+    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    require(payout > 0u64 && payout <= balance, "payout")
+    require(bounty <= balance - payout, "fee")
     let ct: Ciphertext = s.load("ct:" + id).expect("missing")
-    let t: Transcript = Transcript::new(b"XVTEST:WITHDRAW:1")
+    let t: Transcript = Transcript::new(b"XVTEST:CLOSE:1")
     t.append_message(b"contract", get_contract_hash().to_bytes())
-    t.append_message(b"seq", seq.to_be_bytes())
     t.append_message(b"recipient", recipient.to_bytes())
     t.append_message(b"payout", payout.to_be_bytes())
     t.append_message(b"bounty", bounty.to_be_bytes())
-    let proof: BalanceProof = BalanceProof::new(amount, eq)
+    let proof: BalanceProof = BalanceProof::new(payout + bounty, eq)
     require(proof.verify(p, ct, t), "spendproof")
-    let remainder: u64 = amount - payout - bounty
-    s.store("amount:" + id, remainder)
-    s.store("seq:" + id, seq + 1u64)
-    if remainder > 0u64 {
-        ct.sub(payout + bounty)
-        s.store("ct:" + id, ct)
-    }
-    require(transfer(recipient, payout, get_xelis_asset()), "pay")
+    s.store("live:" + id, false)
+    require(transfer(recipient, payout, xel), "pay")
     if bounty > 0u64 {
-        require(transfer(caller, bounty, get_xelis_asset()), "reward")
+        require(transfer(caller, bounty, xel), "reward")
     }
     return 0
 }

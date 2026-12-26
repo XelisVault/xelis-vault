@@ -71,21 +71,38 @@ the compiler path. Run from the repository root with:
 python3 scripts/mixer_devnet.py
 ```
 
-The script first deploys DevnetLedger.slx, a public accounting fixture
-that rejects mainnet callers. It checks a 0.12345678 XEL deposit against
-a native BalanceProof, spends 0.03 XEL plus a 0.001 XEL caller reward,
-then spends the remaining 0.09245678 XEL. It checks transfer destinations,
-asset, originating contract and actual balances. Negative cases cover
-wrong deposit amounts, duplicate keys, redirected recipients, modified
-fees, overdraws, incorrect sequence numbers and repeated withdrawals.
+The script first deploys DevnetLedger.slx, an accounting fixture that
+rejects mainnet callers. It checks a 0.12345678 XEL deposit against a native
+BalanceProof, spends 0.03 XEL plus a 0.001 XEL caller reward, transfers
+the encrypted remainder to another key without public payment and then
+withdraws 0.09245678 XEL. It checks transfer destinations, asset, originating
+contract and actual balances. Negative cases cover mismatched deposits,
+key reuse, redirected recipients, modified fees, overstated change, swapped
+proofs, premature or repeated withdrawals and incorrect final amounts.
 
-The fixture uses the XELIS CommitmentEqualityProof JSON type as input
-to BalanceProof::new. The VM derives the claimed amount from the native
-deposit or stored balance. The current ciphertext is reduced by the public
-outflow and the next proof must verify against that updated ciphertext.
-The same key identifies every withdrawal. Both the amount and the reference
-are public. This fixture has no anonymity set, backup workflow or privately
-transferred change note. Keep it separate from production contracts.
+The fixture uses CommitmentEqualityProof JSON to construct a BalanceProof
+for deposit and closure. During a move the VM subtracts the authorized
+payout and bounty from the stored ciphertext. It checks equality with
+the new output commitment, validates both decryption handles and verifies
+a 64-bit range proof. Successful moves consume the input and reserve a fresh
+key permanently. The fixture accepts one output, including a zero-valued
+one. Close the note directly for a full withdrawal. A zero-valued output
+has no redeemable value.
+
+The devnet example writes an authenticated XChaCha20-Poly1305 backup,
+drops the original change key and uses the restored key for the next move.
+The header contains a version and public note key. The encrypted body holds
+the private note key and atomic amount. Restoration requires a separate
+random 32-byte recovery key, the original genesis hash, contract ID and
+output ciphertext. The test keeps the recovery key in memory and discards
+it on exit. Never use this example as a persistent wallet. The SDK helper
+does not check whether a restored note is still live.
+
+**Privacy boundary.** Each transaction identifies both the consumed and
+created keys. Observers can infer change from the public deposit, payout
+and bounty. A fresh key and ciphertext do not provide an anonymity set.
+The recipient address argument remains public even when payout is zero.
+Keep this fixture separate from production contracts.
 
 The script then compiles and deploys a fresh V7 verifier, generates seven public
 test vectors, checks their successful execution, and changes the spend digest

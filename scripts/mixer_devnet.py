@@ -96,6 +96,7 @@ def devnet(tmp):
         return logs(tx, expected)
 
     guard()
+    genesis = node("get_block_at_topoheight", {"topoheight": 0})["hash"]
     ledger, _ = deploy(SDK / "DevnetLedger.slx", False)
     def balance(expected):
         value = node("get_contract_balance", {"contract": ledger, "asset": ZERO_ASSET})
@@ -104,7 +105,7 @@ def devnet(tmp):
     payer = wallet("get_address")
     vectors = json.loads(subprocess.check_output(
         ["cargo", "run", "--quiet", "--locked", "--example", "ledger_vectors", "--",
-         ledger, payer], cwd=SDK))
+         ledger, payer, genesis, tmp], cwd=SDK))
     deposit, partial, full = (vectors[k] for k in ("deposit", "partial", "full"))
     recipient = partial[2]["value"]["value"]["value"]
     check(recipient != payer, "distinct recipient required")
@@ -115,7 +116,15 @@ def devnet(tmp):
     redirected = partial.copy()
     redirected[2] = val_addr(payer)
     invoke(ledger, 3, redirected, expected="spendproof")
-    invoke(ledger, 3, full, expected="sequence")
+    invoke(ledger, 4, full, expected="spent")
+    invoke(ledger, 3, vectors["wrong"], expected="spendproof")
+    reused = partial.copy()
+    reused[1] = deposit[0]
+    invoke(ledger, 3, reused, expected="duplicate")
+    for pos, reason in [(5, "spendproof"), (6, "spendproof"), (8, "validity"), (9, "range")]:
+        changed = partial.copy()
+        changed[pos] = vectors["internal"][pos]
+        invoke(ledger, 3, changed, expected=reason)
     for pos, value, reason in [(3, 3000001, "spendproof"), (4, 100001, "spendproof"),
                                (3, 12345679, "payout"), (4, 12345678, "fee")]:
         changed = partial.copy()
@@ -126,14 +135,20 @@ def devnet(tmp):
     check(sorted(paid) == sorted([(recipient, 3000000, ZERO_ASSET, ledger),
                                   (payer, 100000, ZERO_ASSET, ledger)]), "partial split")
     balance(9245678)
-    invoke(ledger, 3, partial, expected="sequence")
+    invoke(ledger, 3, partial, expected="spent")
+    internal = vectors["internal"]
+    check(internal[0] == partial[1] and full[0] == internal[1], "key rotation")
+    check(not invoke(ledger, 3, internal), "unexpected public transfer")
+    invoke(ledger, 3, internal, expected="spent")
+    short = full.copy()
+    short[2] = val_u64(9245677)
+    invoke(ledger, 4, short, expected="spendproof")
     balance(9245678)
-    check(invoke(ledger, 3, full) == [(recipient, 9245678, ZERO_ASSET, ledger)], "wrong change")
-    invoke(ledger, 3, full, expected="spent")
+    check(invoke(ledger, 4, full) == [(recipient, 9245678, ZERO_ASSET, ledger)], "wrong change")
+    invoke(ledger, 4, full, expected="spent")
     balance(0)
-    print("Devnet ledger passed deposit binding, partial withdrawal, reward and final spend")
+    print("Devnet ledger passed deposit binding, partial withdrawal, reward, encrypted handoff and final spend")
 
-    genesis = node("get_block_at_topoheight", {"topoheight": 0})["hash"]
     v7, module = deploy(SDK / "OutputVerifier.slx", False)
     subprocess.run(["cargo", "run", "--locked", "--example", "check_output",
                     "--", module, genesis, v7, tmp], cwd=SDK, check=True)

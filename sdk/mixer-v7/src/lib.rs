@@ -1,5 +1,6 @@
 //! Experimental output proofs only. Never authorize a spend with this verifier alone.
 pub mod amount;
+pub mod backup;
 use bulletproofs::RangeProof;
 use curve25519_dalek::traits::IsIdentity;
 use merlin::Transcript;
