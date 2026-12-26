@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -118,6 +119,64 @@ class RelayerBackend:
         self.wallet_auth = wallet_auth
         self.daemon_urls = daemon_urls
         self.submit_lock = threading.Lock()
+        self._last_restart_ts = 0.0
+        self._restart_lock = threading.Lock()
+
+    def _wallet_sync_status(self) -> Tuple[bool, Optional[int]]:
+        try:
+            online = bool(self.wallet_rpc("is_online", timeout=5))
+            topo = int(self.wallet_rpc("get_topoheight", timeout=5) or 0)
+            return online, topo
+        except Exception as exc:
+            sys.stdout.write(f"[WATCHDOG] wallet RPC probe failed: {exc}\n")
+            sys.stdout.flush()
+            return False, None
+
+    def ensure_wallet_synced(self, daemon_topo: Optional[int] = None, max_lag: int = 40) -> Tuple[bool, Optional[int]]:
+        if daemon_topo is None:
+            try:
+                info = self.daemon_rpc("get_info", timeout=10)
+                daemon_topo = int(info.get("topoheight") or 0)
+            except Exception:
+                return False, None
+
+        online, wallet_topo = self._wallet_sync_status()
+        lag = (daemon_topo - wallet_topo) if (wallet_topo is not None and daemon_topo > 0) else 999999
+        if online and lag <= max_lag:
+            return True, wallet_topo
+
+        with self._restart_lock:
+            now = time.monotonic()
+            if now - self._last_restart_ts < 30.0:
+                return online, wallet_topo
+            self._last_restart_ts = now
+            sys.stdout.write(
+                f"[WATCHDOG] wallet stale/offline (online={online}, wallet_topo={wallet_topo}, "
+                f"daemon_topo={daemon_topo}, lag={lag}) -> restarting com.xelisvault.relayer-wallet\n"
+            )
+            sys.stdout.flush()
+            try:
+                subprocess.run(
+                    ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.xelisvault.relayer-wallet"],
+                    timeout=10,
+                    check=False,
+                )
+            except Exception as exc:
+                sys.stdout.write(f"[WATCHDOG] kickstart failed: {exc}\n")
+                sys.stdout.flush()
+                return False, wallet_topo
+
+        # Wait briefly for the restarted wallet to reconnect & catch up
+        for _ in range(12):
+            time.sleep(1.0)
+            online, wallet_topo = self._wallet_sync_status()
+            if online and wallet_topo is not None and (daemon_topo - wallet_topo) <= max_lag:
+                sys.stdout.write(
+                    f"[WATCHDOG] wallet recovered (topo={wallet_topo}, daemon={daemon_topo})\n"
+                )
+                sys.stdout.flush()
+                return True, wallet_topo
+        return online, wallet_topo
 
     @staticmethod
     def _rpc(url: str, method: str, params: Any = None, auth: Optional[Tuple[str, str]] = None, timeout: int = 20) -> Any:
@@ -184,13 +243,19 @@ class RelayerBackend:
 
     def health(self) -> Dict[str, Any]:
         info = self.daemon_rpc("get_info")
+        daemon_topo = int(info.get("topoheight") or 0)
         rel_addr = self.wallet_rpc("get_address")
         rel_bal = int(self.wallet_rpc("get_balance", {"asset": ZERO_ASSET}) or 0)
+        wallet_online, wallet_topo = self._wallet_sync_status()
+        wallet_lag = (daemon_topo - wallet_topo) if (wallet_topo is not None and daemon_topo > 0) else None
         counts = {str(d): int(self.read_key(f"cnt:{d}") or 0) for d in range(len(DENOMS))}
         return {
             "status": "ok",
             "network": info.get("network"),
-            "topoheight": info.get("topoheight"),
+            "topoheight": daemon_topo,
+            "wallet_online": wallet_online,
+            "wallet_topoheight": wallet_topo,
+            "wallet_lag": wallet_lag,
             "contract": self.contract,
             "relayer_address": rel_addr,
             "relayer_balance_atomic": rel_bal,
@@ -303,6 +368,7 @@ class RelayerBackend:
             val_u64(not_before_topo),
         ]
         with self.submit_lock:
+            self.ensure_wallet_synced(now_topo)
             tx_res = self.wallet_rpc("build_transaction", {
                 "invoke_contract": {
                     "contract": self.contract,
@@ -327,14 +393,17 @@ def make_handler(backend: RelayerBackend, limiter: RateLimiter, allowed_origin: 
     class RelayerHandler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: Dict[str, Any]) -> None:
             raw = json.dumps(body).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", allowed_origin)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", allowed_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stdout.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {self.client_address[0]} {fmt % args}\n")
@@ -377,8 +446,12 @@ def make_handler(backend: RelayerBackend, limiter: RateLimiter, allowed_origin: 
                 result = backend.relay(payload)
                 self._send(200, result)
             except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                sys.stdout.write(f"[RELAY ERROR 400] {exc}\n")
+                sys.stdout.flush()
                 self._send(400, {"error": str(exc)})
             except Exception as exc:
+                sys.stdout.write(f"[RELAY ERROR 502] {exc}\n")
+                sys.stdout.flush()
                 self._send(502, {"error": str(exc)})
 
     return RelayerHandler
@@ -403,6 +476,18 @@ def main() -> None:
 
     backend = RelayerBackend(contract, wallet_url, wallet_auth, daemon_urls)
     limiter = RateLimiter(RATE_LIMIT_BURST, RATE_LIMIT_WINDOW_S)
+
+    def _watchdog_loop() -> None:
+        while True:
+            try:
+                backend.ensure_wallet_synced()
+            except Exception as exc:
+                sys.stdout.write(f"[WATCHDOG] loop error: {exc}\n")
+                sys.stdout.flush()
+            time.sleep(60.0)
+
+    threading.Thread(target=_watchdog_loop, daemon=True, name="wallet-sync-watchdog").start()
+
     server = ThreadingHTTPServer((bind_host, bind_port), make_handler(backend, limiter, allowed_origin))
     print(f"PrivacyMixerV6 relayer listening on http://{bind_host}:{bind_port} (contract={contract[:16]}...)")
     sys.stdout.flush()
