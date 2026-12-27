@@ -1,7 +1,7 @@
 # PrivacyMixer V6.2.1 — mainnet
 
 This release was deployed at mainnet topoheight 10,675,118. [Inspect the contract](https://explorer.xelis.io/?tab=contract#contract=1ad2e6be4e99cbfa5fceb116c3cc68b2902954a26d78c0ac47f6b15e5b4fd37d) or check [the deployment record](mainnet.json).
-For the existing deployment, load `source releases/mixer-v6.2/mainnet.env` from the repository root. Skip the deployment commands below. The wallet and daemon endpoints must be configured separately. The public website is read-only. Independent review and public testnet validation remain outstanding.
+For the existing deployment, load `source releases/mixer-v6.2/mainnet.env` from the repository root. Skip the deployment commands below. The wallet and daemon endpoints must be configured separately. See the [manual and automatic relay guide](RELAIS.md). Independent review and public testnet validation remain outstanding.
 
 This package contains Silex source, compiled binary, ABI, module JSON, the local
 operator CLI, V6-compatible ring signer and HTTP relay. It targets XELIS 1.25.0.

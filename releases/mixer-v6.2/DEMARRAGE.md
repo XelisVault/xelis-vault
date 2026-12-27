@@ -1,6 +1,6 @@
 # PrivacyMixer V6.2.1 — Guide de déploiement
 
-La V6.2.1 est déployée sur le [mainnet XELIS](https://explorer.xelis.io/?tab=contract#contract=1ad2e6be4e99cbfa5fceb116c3cc68b2902954a26d78c0ac47f6b15e5b4fd37d) à la hauteur topologique 10 675 118. Pour ce contrat, charger `source releases/mixer-v6.2/mainnet.env` depuis la racine du dépôt et ignorer les commandes de déploiement. Configurer séparément le nœud et le portefeuille locaux. Le site reste en lecture seule. La validation sur testnet public et l’audit indépendant restent à effectuer.
+La V6.2.1 est déployée sur le [mainnet XELIS](https://explorer.xelis.io/?tab=contract#contract=1ad2e6be4e99cbfa5fceb116c3cc68b2902954a26d78c0ac47f6b15e5b4fd37d) à la hauteur topologique 10 675 118. Pour ce contrat, charger `source releases/mixer-v6.2/mainnet.env` depuis la racine du dépôt et ignorer les commandes de déploiement. Configurer séparément le nœud et le portefeuille locaux. Voir le [guide des relais manuels et automatiques](RELAIS.md). La validation sur testnet public et l’audit indépendant restent à effectuer.
 
 Cette version est compilée pour XELIS 1.25.0. Elle ne contient aucune seed et ne modifie pas le site. Les notes V6.1 restent séparées.
 
