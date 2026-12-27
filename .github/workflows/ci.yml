@@ -10,7 +10,7 @@
 #                 numbering, and the mixer keeps ZERO inter-contract calls
 #   tests       : pytest functional suite (sanity placeholder included so the
 #                 job is never empty)
-#   structure   : repo layout (8 active families), no legacy imports, no secrets, no blobs
+#   structure   : repo layout (10 active families), no legacy imports, no secrets, no blobs
 # ============================================================================
 name: strict-ci
 
@@ -72,16 +72,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Download the pinned silex-cli v1.0.0 release binary
+      - name: Download the pinned silex-cli v1.1.0 release binary
         run: |
           curl -fsSL -o silex-cli \
-            https://github.com/xelis-project/silex-cli/releases/download/v1.0.0/silex-cli-linux-x86_64
+            https://github.com/xelis-project/silex-cli/releases/download/v1.1.0/silex-cli-linux-x86_64
           chmod +x silex-cli
           ./silex-cli compile --help >/dev/null
       - name: Compile every contract + pin the ABIs (silex_compile_check.py)
         env:
           SILEX_CLI: "${{ github.workspace }}/silex-cli"
         run: python scripts/silex_compile_check.py
+
+  xvm-integration:
+    name: "Real XELIS XVM integration (multi-contract + ScheduledExecution)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/xvm-tests
+      - name: Run core protocol XVM integration suite
+        run: cargo test --locked --manifest-path sdk/xvm-tests/Cargo.toml -- --nocapture
 
   tests:
     name: "Functional tests (pytest)"
@@ -144,3 +160,5 @@ jobs:
         run: python scripts/verify_pass3_math.py
       - name: PASS 4 - cross-contract parity (calls, signatures, ABI)
         run: python scripts/verify_pass4_parity.py
+      - name: CORE PARITY - 6 core contracts <-> ABIs <-> SDK <-> Governance ACT_*
+        run: python scripts/verify_core_parity.py

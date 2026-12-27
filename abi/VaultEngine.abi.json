@@ -1,7 +1,7 @@
 {
   "data": [
     {
-      "entry_id": 14,
+      "entry_id": 30,
       "name": "init_xusd",
       "outputs": "u64",
       "params": [
@@ -13,7 +13,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 15,
+      "entry_id": 31,
       "name": "set_oracle",
       "outputs": "u64",
       "params": [
@@ -29,14 +29,45 @@
       "type": "entry"
     },
     {
-      "entry_id": 16,
+      "entry_id": 32,
+      "name": "set_fee_router",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "router",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 33,
+      "name": "set_governance",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gov",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 34,
+      "name": "lock_governance",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 35,
       "name": "open_vault",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 17,
+      "entry_id": 36,
       "name": "add_collateral",
       "outputs": "u64",
       "params": [
@@ -48,7 +79,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 18,
+      "entry_id": 37,
       "name": "borrow",
       "outputs": "u64",
       "params": [
@@ -64,7 +95,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 19,
+      "entry_id": 38,
       "name": "repay",
       "outputs": "u64",
       "params": [
@@ -76,7 +107,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 20,
+      "entry_id": 39,
       "name": "withdraw_collateral",
       "outputs": "u64",
       "params": [
@@ -92,7 +123,33 @@
       "type": "entry"
     },
     {
-      "entry_id": 21,
+      "entry_id": 40,
+      "name": "sp_deposit",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 41,
+      "name": "sp_withdraw",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 42,
+      "name": "sp_claim",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 43,
       "name": "liquidate",
       "outputs": "u64",
       "params": [
@@ -104,7 +161,19 @@
       "type": "entry"
     },
     {
-      "entry_id": 22,
+      "entry_id": 44,
+      "name": "liquidate_direct",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 45,
       "name": "redeem",
       "outputs": "u64",
       "params": [
@@ -116,72 +185,27 @@
       "type": "entry"
     },
     {
-      "entry_id": 23,
-      "name": "set_paused",
+      "entry_id": 46,
+      "name": "claim_shutdown_xusd",
       "outputs": "u64",
-      "params": [
-        {
-          "name": "paused",
-          "type": "bool"
-        }
-      ],
+      "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 24,
-      "name": "set_params",
+      "entry_id": 47,
+      "name": "claim_shutdown_collateral",
       "outputs": "u64",
       "params": [
         {
-          "name": "min_cr_bps",
-          "type": "u64"
-        },
-        {
-          "name": "liq_penalty_bps",
-          "type": "u64"
-        },
-        {
-          "name": "stability_bps",
-          "type": "u64"
-        },
-        {
-          "name": "redeem_fee_bps",
-          "type": "u64"
-        },
-        {
-          "name": "grace_topos",
+          "name": "vid",
           "type": "u64"
         }
       ],
       "type": "entry"
     },
     {
-      "entry_id": 25,
-      "name": "claim_fees",
-      "outputs": "u64",
-      "params": [
-        {
-          "name": "amount",
-          "type": "u64"
-        }
-      ],
-      "type": "entry"
-    },
-    {
-      "entry_id": 26,
-      "name": "propose_admin",
-      "outputs": "u64",
-      "params": [
-        {
-          "name": "nominee",
-          "type": "Address"
-        }
-      ],
-      "type": "entry"
-    },
-    {
-      "entry_id": 27,
-      "name": "accept_admin",
+      "entry_id": 48,
+      "name": "flush_fees",
       "outputs": "u64",
       "params": [],
       "type": "entry"

@@ -288,6 +288,103 @@ COMMUNITY_ENTRY_IDS_ALT = {
 }
 
 # ---------------------------------------------------------------------------
+# Core xUSD / VLT / Governance / Chat chunk ids (v1.25.0+ V1, declaration order)
+# Verified against abi/*.json and contracts/ by scripts/verify_core_parity.py.
+# ---------------------------------------------------------------------------
+VLT_ASSET_CONTRACT = "VLTAsset"
+VLT_ASSET_ENTRY_IDS = {
+    "init_vlt": 6,
+    "set_governance": 7,
+    "lock_governance": 8,
+    "create_vesting": 9,
+    "release_genesis_contract": 10,
+    "release_genesis_address": 11,
+    "finalize_genesis": 12,
+    "claim_vested": 13,
+}
+
+ORACLE_CONTRACT = "StakedOracle"
+ORACLE_ENTRY_IDS = {
+    "register_provider": 13,
+    "add_stake": 14,
+    "set_feeder": 15,
+    "request_unstake": 16,
+    "withdraw_unstake": 17,
+    "remove_inactive_provider": 18,
+    "submit_price": 20,
+    "aggregate_feed": 21,
+    "claim_rewards": 22,
+    "fund_rewards": 23,
+    "flush_fees": 24,
+    "set_governance": 25,
+    "lock_governance": 26,
+    "add_feed": 27,
+    "set_stake_asset": 28,
+    "set_fee_router": 29,
+}
+
+VAULT_CONTRACT = "VaultEngine"
+VAULT_ENTRY_IDS = {
+    "init_xusd": 30,
+    "set_oracle": 31,
+    "set_fee_router": 32,
+    "set_governance": 33,
+    "lock_governance": 34,
+    "open_vault": 35,
+    "add_collateral": 36,
+    "borrow": 37,
+    "repay": 38,
+    "withdraw_collateral": 39,
+    "sp_deposit": 40,
+    "sp_withdraw": 41,
+    "sp_claim": 42,
+    "liquidate": 43,
+    "liquidate_direct": 44,
+    "redeem": 45,
+    "claim_shutdown_xusd": 46,
+    "claim_shutdown_collateral": 47,
+    "flush_fees": 48,
+}
+
+FEE_ROUTER_CONTRACT = "FeeRouter"
+FEE_ROUTER_ENTRY_IDS = {
+    "deposit_fees": 5,
+    "distribute": 6,
+    "set_targets": 7,
+    "set_governance": 8,
+    "lock_governance": 9,
+}
+
+GOVERNANCE_CONTRACT = "Governance"
+GOVERNANCE_ENTRY_IDS = {
+    "stake": 16,
+    "extend_lock": 17,
+    "unstake": 18,
+    "sync_rewards": 19,
+    "claim_rewards": 20,
+    "propose": 21,
+    "vote": 22,
+    "queue_proposal": 23,
+    "execute_proposal": 24,
+    "cancel_proposal": 25,
+    "propose_guardian_op": 26,
+    "confirm_guardian_op": 27,
+    "execute_guardian_op": 28,
+    "set_assets": 29,
+}
+
+CHAT_CONTRACT = "VaultChat"
+CHAT_ENTRY_IDS = {
+    "register_identity": 6,
+    "rotate_prekey": 7,
+    "revoke_identity": 8,
+    "post_sealed": 9,
+    "set_paused": 10,
+    "propose_admin": 11,
+    "accept_admin": 12,
+}
+
+# ---------------------------------------------------------------------------
 # ValueCell builders (adjacently tagged JSON, mirrors the official CLI)
 # ---------------------------------------------------------------------------
 

@@ -1,0 +1,407 @@
+// ============================================================================
+// VLTAsset v1.0.0 — XelisVault Protocol
+// ============================================================================
+// Native fixed-supply VLT token issuer + immutable genesis distributor +
+// linear cliff vesting vault for XELIS (ContractVersion::V1).
+//
+// SECURITY INVARIANTS:
+//   * Fixed 10,000,000 VLT cap (8 decimals) enforced at the XELIS protocol
+//     level via MaxSupplyMode::Fixed. ZERO mint function exists anywhere.
+//   * Genesis allocations and vesting schedules are strictly bootstrap-only
+//     and permanently sealed once finalize_genesis() runs (allocated == cap).
+//   * Revocable vesting stops future accrual only; already-vested tokens stay
+//     claimable by the beneficiary. Unvested tokens route to treasury or burn.
+//   * Post-lock governance actions authenticate strictly via
+//     get_contract_caller() == GOV_KEY (no single EOA admin after lock).
+//   * Every entry returns 0 (XELIS XVM rollback rule) and emits fire_rpc_event.
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor               1   only_bootstrap            2   only_gov
+//    3   checked_add               4   vest_key                  5   compute_vested
+//    6   init_vlt                  7   set_governance            8   lock_governance
+//    9   create_vesting            10  release_genesis_contract  11  release_genesis_address
+//    12  finalize_genesis          13  claim_vested              14  gov_revoke_vesting
+//    15  get_vlt_asset             16  get_vesting               17  get_claimable
+//    18  get_stats                 19  get_version
+// ============================================================================
+
+const VERSION: string = "VLTAsset v1.0.0"
+
+const TOTAL_SUPPLY: u64 = 1000000000000000
+const MAX_VESTING_TOPOS: u64 = 31536000
+
+const ADMIN_KEY: string = "adm"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
+const VLT_ASSET_KEY: string = "vlt"
+const XEL_ASSET_KEY: string = "xa"
+const GENESIS_DONE_KEY: string = "gdn"
+const ALLOCATED_KEY: string = "alc"
+const VEST_COUNT_KEY: string = "vsc"
+const VEST_LOCKED_KEY: string = "vlk"
+
+const VEST_PREFIX: string = "vs:"
+
+// RPC Events
+const EV_VLT_INIT: u64 = 1
+const EV_GOV_SET: u64 = 2
+const EV_GOV_LOCKED: u64 = 3
+const EV_VESTING_CREATED: u64 = 4
+const EV_GENESIS_RELEASED: u64 = 5
+const EV_GENESIS_FINALIZED: u64 = 6
+const EV_VESTED_CLAIMED: u64 = 7
+const EV_VESTING_REVOKED: u64 = 8
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    s.store(ADMIN_KEY, deployer)
+    s.store(XEL_ASSET_KEY, get_xelis_asset())
+    s.store(GOV_LOCKED_KEY, false)
+    s.store(GENESIS_DONE_KEY, false)
+    s.store(ALLOCATED_KEY, 0u64)
+    s.store(VEST_COUNT_KEY, 0u64)
+    s.store(VEST_LOCKED_KEY, 0u64)
+    return 0
+}
+
+// 1. Bootstrap-only guard (valid only before finalize_genesis)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    require(s.load(GENESIS_DONE_KEY).unwrap_or(false) == false, "sealed")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 2. Governance guard (contract-caller only once locked)
+fn only_gov() {
+    let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 3. Overflow-checked u64 addition
+fn checked_add(a: u64, b: u64) -> u64 {
+    let sum: u128 = (a as u128) + (b as u128)
+    require(sum <= 18446744073709551615u128, "ovf")
+    return sum as u64
+}
+
+// 4. Vesting schedule storage key
+fn vest_key(vid: u64, field: string) -> string {
+    return VEST_PREFIX + vid.to_string(10u32) + ":" + field
+}
+
+// 5. Compute vested tokens at topoheight `now`
+fn compute_vested(vid: u64, now: u64) -> u64 {
+    let s: Storage = Storage::new()
+    let amount: u64 = s.load(vest_key(vid, "am")).unwrap_or(0)
+    if amount == 0 { return 0 }
+    let is_rev: bool = s.load(vest_key(vid, "rk")).unwrap_or(false)
+    if is_rev {
+        return amount
+    }
+    let cliff_t: u64 = s.load(vest_key(vid, "cf")).unwrap_or(0)
+    if now < cliff_t { return 0 }
+    let end_t: u64 = s.load(vest_key(vid, "en")).unwrap_or(0)
+    if now >= end_t { return amount }
+    let start_t: u64 = s.load(vest_key(vid, "st")).unwrap_or(0)
+    if end_t <= start_t { return amount }
+    let elapsed: u128 = (now - start_t) as u128
+    let dur: u128 = (end_t - start_t) as u128
+    return ((amount as u128) * elapsed / dur) as u64
+}
+
+// 6. Create native fixed-supply VLT asset (one-time, bootstrap only)
+entry init_vlt(asset_id: u64) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(VLT_ASSET_KEY).is_none(), "exists")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    let bal_before: u64 = get_balance_for_asset(xel).unwrap_or(0)
+
+    let a_opt: optional<Asset> = Asset::create(
+        asset_id,
+        "XELIS Vault",
+        "VLT",
+        8u8,
+        MaxSupplyMode::Fixed { max_supply: TOTAL_SUPPLY }
+    )
+    require(a_opt.is_some(), "assetfail")
+    let vlt: Hash = a_opt.expect("guarded").get_hash()
+    let vlt_bal: u64 = get_balance_for_asset(vlt).unwrap_or(0)
+    require(vlt_bal == TOTAL_SUPPLY, "assetbal")
+
+    let bal_after: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let fee_paid: u64 = bal_before >= bal_after ? bal_before - bal_after : 0
+    let refund: u64 = dep > fee_paid ? dep - fee_paid : 0
+
+    s.store(VLT_ASSET_KEY, vlt)
+    if refund > 0 {
+        let ok: bool = transfer(caller, refund, xel)
+        require(ok, "txfail")
+    }
+    fire_rpc_event(EV_VLT_INIT, [vlt.to_hex(), TOTAL_SUPPLY.to_string(10u32)])
+    return 0
+}
+
+// 7. Set governance contract hash (before lock)
+entry set_governance(gov: Hash) -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+    require(gov != Hash::zero(), "badgov")
+    s.store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 8. Permanently lock governance contract (disables EOA gov override forever)
+entry lock_governance() -> u64 {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    s.store(GOV_LOCKED_KEY, true)
+    let gdone: bool = s.load(GENESIS_DONE_KEY).unwrap_or(false)
+    if gdone {
+        s.delete(ADMIN_KEY)
+    }
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    return 0
+}
+
+// 9. Create linear cliff vesting schedule from unallocated genesis supply
+entry create_vesting(beneficiary: Address, amount: u64, cliff_topos: u64, duration_topos: u64, revocable: bool) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(VLT_ASSET_KEY).is_some(), "novlt")
+    require(amount > 0, "badamt")
+    require(duration_topos > 0 && duration_topos <= MAX_VESTING_TOPOS, "baddur")
+    require(cliff_topos <= duration_topos, "badcliff")
+
+    let alloc: u64 = checked_add(s.load(ALLOCATED_KEY).unwrap_or(0), amount)
+    require(alloc <= TOTAL_SUPPLY, "overcap")
+
+    let vid: u64 = s.load(VEST_COUNT_KEY).unwrap_or(0)
+    let now: u64 = get_current_topoheight()
+    s.store(vest_key(vid, "bn"), beneficiary)
+    s.store(vest_key(vid, "am"), amount)
+    s.store(vest_key(vid, "cl"), 0u64)
+    s.store(vest_key(vid, "st"), now)
+    s.store(vest_key(vid, "cf"), checked_add(now, cliff_topos))
+    s.store(vest_key(vid, "en"), checked_add(now, duration_topos))
+    s.store(vest_key(vid, "rv"), revocable)
+    s.store(vest_key(vid, "rk"), false)
+    s.store(VEST_COUNT_KEY, vid + 1)
+    s.store(ALLOCATED_KEY, alloc)
+    s.store(VEST_LOCKED_KEY, checked_add(s.load(VEST_LOCKED_KEY).unwrap_or(0), amount))
+
+    fire_rpc_event(EV_VESTING_CREATED, [vid.to_string(10u32), beneficiary.to_string(), amount.to_string(10u32)])
+    return 0
+}
+
+// 10. Release genesis VLT allocation directly to a protocol contract
+entry release_genesis_contract(dest_contract: Hash, amount: u64) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "novlt")
+    let vlt: Hash = vlt_opt.expect("guarded")
+    require(dest_contract != Hash::zero(), "baddest")
+    require(amount > 0, "badamt")
+
+    let alloc: u64 = checked_add(s.load(ALLOCATED_KEY).unwrap_or(0), amount)
+    require(alloc <= TOTAL_SUPPLY, "overcap")
+    s.store(ALLOCATED_KEY, alloc)
+
+    let ok: bool = transfer_contract(dest_contract, amount, vlt)
+    require(ok, "txfail")
+    fire_rpc_event(EV_GENESIS_RELEASED, ["contract", dest_contract.to_hex(), amount.to_string(10u32)])
+    return 0
+}
+
+// 11. Release genesis VLT allocation to an address (e.g. DEX seed / multisig)
+entry release_genesis_address(dest: Address, amount: u64) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "novlt")
+    let vlt: Hash = vlt_opt.expect("guarded")
+    require(amount > 0, "badamt")
+
+    let alloc: u64 = checked_add(s.load(ALLOCATED_KEY).unwrap_or(0), amount)
+    require(alloc <= TOTAL_SUPPLY, "overcap")
+    s.store(ALLOCATED_KEY, alloc)
+
+    let ok: bool = transfer(dest, amount, vlt)
+    require(ok, "txfail")
+    fire_rpc_event(EV_GENESIS_RELEASED, ["address", dest.to_string(), amount.to_string(10u32)])
+    return 0
+}
+
+// 12. Permanently seal genesis distribution (requires 100% accounted for)
+entry finalize_genesis() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(VLT_ASSET_KEY).is_some(), "novlt")
+    require(s.load(ALLOCATED_KEY).unwrap_or(0) == TOTAL_SUPPLY, "unalloc")
+    s.store(GENESIS_DONE_KEY, true)
+    let glocked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if glocked {
+        s.delete(ADMIN_KEY)
+    }
+    fire_rpc_event(EV_GENESIS_FINALIZED, [TOTAL_SUPPLY.to_string(10u32)])
+    return 0
+}
+
+// 13. Claim vested VLT tokens (beneficiary only)
+entry claim_vested(vid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "novlt")
+    let vlt: Hash = vlt_opt.expect("guarded")
+    require(vid < s.load(VEST_COUNT_KEY).unwrap_or(0), "novest")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let bn_opt: optional<Address> = s.load(vest_key(vid, "bn"))
+    require(bn_opt.is_some() && bn_opt.expect("guarded") == caller, "notben")
+
+    let vested: u64 = compute_vested(vid, get_current_topoheight())
+    let claimed: u64 = s.load(vest_key(vid, "cl")).unwrap_or(0)
+    require(vested > claimed, "nothing")
+    let payout: u64 = vested - claimed
+
+    let locked_total: u64 = s.load(VEST_LOCKED_KEY).unwrap_or(0)
+    require(locked_total >= payout, "accerr")
+    s.store(vest_key(vid, "cl"), vested)
+    s.store(VEST_LOCKED_KEY, locked_total - payout)
+
+    let ok: bool = transfer(caller, payout, vlt)
+    require(ok, "txfail")
+    fire_rpc_event(EV_VESTED_CLAIMED, [vid.to_string(10u32), caller.to_string(), payout.to_string(10u32)])
+    return 0
+}
+
+// 14. Governance-only revoke of unvested portion of a revocable schedule
+pub fn gov_revoke_vesting(treasury_contract: Hash, vid: u64) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "novlt")
+    let vlt: Hash = vlt_opt.expect("guarded")
+    require(vid < s.load(VEST_COUNT_KEY).unwrap_or(0), "novest")
+    require(s.load(vest_key(vid, "rv")).unwrap_or(false), "irrev")
+    require(s.load(vest_key(vid, "rk")).unwrap_or(false) == false, "revoked")
+
+    let amount: u64 = s.load(vest_key(vid, "am")).unwrap_or(0)
+    let vested: u64 = compute_vested(vid, get_current_topoheight())
+    let unvested: u64 = amount > vested ? amount - vested : 0
+
+    let locked_total: u64 = s.load(VEST_LOCKED_KEY).unwrap_or(0)
+    require(locked_total >= unvested, "accerr")
+    s.store(vest_key(vid, "am"), vested)
+    s.store(vest_key(vid, "rk"), true)
+    s.store(VEST_LOCKED_KEY, locked_total - unvested)
+
+    if unvested > 0 {
+        if treasury_contract == Hash::zero() {
+            let ok_burn: bool = burn(unvested, vlt)
+            require(ok_burn, "burnfail")
+        } else {
+            let ok_tx: bool = transfer_contract(treasury_contract, unvested, vlt)
+            require(ok_tx, "txfail")
+        }
+    }
+    fire_rpc_event(EV_VESTING_REVOKED, [vid.to_string(10u32), unvested.to_string(10u32)])
+    return 0
+}
+
+// 15. Read VLT native asset hash
+pub fn get_vlt_asset() -> optional<Hash> {
+    return Storage::new().load(VLT_ASSET_KEY)
+}
+
+// 16. Read vesting schedule metadata
+pub fn get_vesting(vid: u64) -> (string, u64, u64, u64, u64, u64, bool, bool) {
+    let s: Storage = Storage::new()
+    let bn_opt: optional<Address> = s.load(vest_key(vid, "bn"))
+    let bn_str: string = bn_opt.is_some() ? bn_opt.expect("guarded").to_string() : ""
+    return (
+        bn_str,
+        s.load(vest_key(vid, "am")).unwrap_or(0),
+        s.load(vest_key(vid, "cl")).unwrap_or(0),
+        s.load(vest_key(vid, "st")).unwrap_or(0),
+        s.load(vest_key(vid, "cf")).unwrap_or(0),
+        s.load(vest_key(vid, "en")).unwrap_or(0),
+        s.load(vest_key(vid, "rv")).unwrap_or(false),
+        s.load(vest_key(vid, "rk")).unwrap_or(false)
+    )
+}
+
+// 17. Read currently claimable vested VLT
+pub fn get_claimable(vid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    if vid >= s.load(VEST_COUNT_KEY).unwrap_or(0) { return 0 }
+    let vested: u64 = compute_vested(vid, get_current_topoheight())
+    let claimed: u64 = s.load(vest_key(vid, "cl")).unwrap_or(0)
+    return vested > claimed ? vested - claimed : 0
+}
+
+// 18. Read token supply & genesis status
+pub fn get_stats() -> (u64, u64, u64, u64, bool, bool) {
+    let s: Storage = Storage::new()
+    return (
+        TOTAL_SUPPLY,
+        s.load(ALLOCATED_KEY).unwrap_or(0),
+        s.load(VEST_LOCKED_KEY).unwrap_or(0),
+        s.load(VEST_COUNT_KEY).unwrap_or(0),
+        s.load(GENESIS_DONE_KEY).unwrap_or(false),
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    )
+}
+
+// 19. Version
+pub fn get_version() -> string {
+    return VERSION
+}

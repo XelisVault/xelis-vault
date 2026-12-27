@@ -1,126 +1,235 @@
 // ============================================================================
-// VaultEngine v4 — XelisVault Protocol
+// VaultEngine v5.0.0 — XelisVault Protocol
 // ============================================================================
-// Self-contained single-contract CDP lending engine for XEL -> xUSD on
-// XELIS v1.25.0. Replaces legacy VaultEngineV3 + xUSD + volatile 1:1 PSM.
+// Self-contained CDP engine + native mintable xUSD + Liquity-style O(1)
+// Stability Pool + O(1) bad-debt redistribution + dynamic baseRate BTree
+// redemptions + Recovery Mode + Global Settlement for XELIS (ContractVersion::V1).
 //
-// WHAT CHANGED OVER LEGACY VaultEngineV3 / PSM:
-//   * NO volatile 1:1 PSM (backing a stablecoin 1:1 with volatile XEL causes
-//     bank-run insolvency on price drops).
-//   * NO broken *_confidential stubs (deposit_confidential had no deposit
-//     check; borrow_confidential had no CR check; repay_confidential had
-//     no range proof on the remainder).
-//   * NO update_channel_meta chat leak.
-//   * NO execute_emergency_withdraw rug switch.
-//   * ALL 3 CRITICAL LIQUIDATION BUGS FIXED:
-//       1. Requires real attached xUSD deposit (`get_deposit_for_asset`)
-//          and burns it NATIVELY via `burn()` (no unchecked cross-call).
-//       2. Exact u128 seizure formula (NO price/price cancellation!):
-//            collateral_to_seize = repay * (10000 + penalty) * PRICE_DECIMALS
-//                                  / (10000 * price)
-//       3. Partial liquidation correctly preserves unpaid accrued interest
-//          (never resets `debt_index` while interest remains unpaid).
-//   * XELIS v1.25.0 NATIVE PRIMITIVES:
-//       - `ReadOnlyStorage` reads StakedOracle v2 directly (ZERO cross-calls,
-//         checks circuit breaker and staleness!).
-//       - `MemoryStorage` transient reentrancy guard (zero persistent gas).
-//       - `BTreeStore` index keyed by (coll_per_debt, vault_id) for
-//         O(log N) lowest-CR redemptions (price-independent Liquity ordering).
-//       - Native `Asset::create(..., MaxSupplyMode::Mintable)` + `mint()` +
-//         `burn()` in ONE contract (no minter/burner cross-call dance).
+// SECURITY FIXES OVER v4.0.0:
+//   * ALL `entry` functions strictly return 0 (XELIS XVM rollback rule) and
+//     emit fire_rpc_event payloads for off-chain WS indexers.
+//   * IMMORTAL-VAULT EXPLOIT FIXED: removed resettable `grace_topos` on `lt`.
+//     Uses MCR (200% borrow) + LCR (150% immediate liquidation) + Recovery
+//     Mode (220% TCR).
+//   * DEFLATIONARY xUSD INSOLVENCY FIXED: ONLY `principal_paid` is burned on
+//     repay/liquidate/redeem. Accrued stability-fee interest stays in
+//     circulation, split between Stability Pool depositors (xUSD yield) and
+//     FeeRouter (VLT stakers / surplus buffer / oracle rewards / treasury).
+//   * UNIFIED DEBT SHARES: eliminates stale `unpaid_int` splitting so the
+//     BTree key `(coll_per_share, vid)` is 100% invariant to oracle price AND
+//     time-accrued interest.
+//   * DUST DoS & UNDERWATER REDEMPTION THEFT FIXED: enforces MIN_DEBT (50 xUSD),
+//     refuses to redeem across unliquidated underwater vaults ("liqfirst"), and
+//     scales `take` proportionally if collateral < take/price.
+//   * INTEGRATED STABILITY POOL (O(1) Liquity P/S/epoch/scale + overflow-free
+//     mul_div_u128): absorbs liquidations instantly without external xUSD,
+//     earns XEL liquidation discounts + xUSD stability-fee yield.
+//   * O(1) REDISTRIBUTION fallback when SP is empty (zero orphaned bad debt).
+//   * DEBT CEILING + GLOBAL SETTLEMENT (emergency shutdown fair pro-rata exit).
+//   * GOVERNANCE AUTH: once locked, all `pub fn gov_*` strictly require
+//     `get_contract_caller() == GOV_KEY` (no single EOA admin).
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
 // ----------------------------------------------------------------------------
-//    0   constructor         1   only_admin          2   enter_guard
-//    3   exit_guard          4   checked_add         5   vault_key
-//    6   cr_key              7   read_xel_price      8   update_fee_index
-//    9   accrued_debt        10  cr_bps              11  coll_per_debt
-//    12  reindex_vault       13  remove_index        14  init_xusd
-//    15  set_oracle          16  open_vault          17  add_collateral
-//    18  borrow              19  repay               20  withdraw_collateral
-//    21  liquidate           22  redeem              23  set_paused
-//    24  set_params          25  claim_fees          26  propose_admin
-//    27  accept_admin        28  get_vault           29  get_health_bps
-//    30  get_stats           31  get_config          32  get_version
+//    0   constructor                 1   only_gov                    2   only_bootstrap
+//    3   enter_guard                 4   exit_guard                  5   checked_add
+//    6   ceil_div_u128               7   mul_div_u128                8   vault_key
+//    9   sp_snap_key                 10  sp_user_key                 11  cr_key
+//    12  read_xel_price              13  update_fee_index            14  current_base_rate_bps
+//    15  debt_of_shares              16  shares_for_amount           17  split_payment
+//    18  cr_bps                      19  coll_per_share              20  is_recovery_mode
+//    21  settle_redistribution       22  preview_vault               23  reindex_vault
+//    24  remove_index                25  sp_compounded_deposit       26  sp_calc_gains
+//    27  sp_credit_xusd_yield        28  sp_credit_liquidation       29  sp_settle_user
+//    30  init_xusd                   31  set_oracle                  32  set_fee_router
+//    33  set_governance              34  lock_governance             35  open_vault
+//    36  add_collateral              37  borrow                      38  repay
+//    39  withdraw_collateral         40  sp_deposit                  41  sp_withdraw
+//    42  sp_claim                    43  liquidate                   44  liquidate_direct
+//    45  redeem                      46  claim_shutdown_xusd         47  claim_shutdown_collateral
+//    48  flush_fees                  49  gov_set_params              50  gov_set_risk_caps
+//    51  gov_set_paused              52  gov_set_oracle              53  gov_set_fee_router
+//    54  gov_trigger_shutdown        55  get_vault                   56  get_sp_position
+//    57  get_health_bps              58  get_stats                   59  get_config
+//    60  get_version
 // ============================================================================
 
-const VERSION: string = "VaultEngine v4.0.0"
+const VERSION: string = "VaultEngine v5.0.0"
 
 const PRICE_DECIMALS: u128 = 100000000u128
 const FEE_SCALE: u128 = 1000000000000u128
+const SP_SCALE: u128 = 1000000000u128
+const SP_SCALE_THRESH: u128 = 1000u128
+const SP_SCALE_FACTOR: u128 = 1000000u128
 const TOPOS_PER_YEAR: u128 = 6307200u128
 const BPS_SCALE: u128 = 10000u128
+const BASE_RATE_DECAY_TOPOS: u64 = 8640
 
 const DEFAULT_MIN_CR_BPS: u64 = 20000
+const DEFAULT_LIQ_CR_BPS: u64 = 15000
+const DEFAULT_RECOVERY_CR_BPS: u64 = 22000
 const DEFAULT_LIQ_PENALTY_BPS: u64 = 1000
+const DEFAULT_KEEPER_TIP_BPS: u64 = 50
 const DEFAULT_STABILITY_FEE_BPS: u64 = 200
-const DEFAULT_REDEEM_FEE_BPS: u64 = 50
-const DEFAULT_GRACE_TOPOS: u64 = 10
+const DEFAULT_SP_YIELD_SPLIT_BPS: u64 = 5000
+const DEFAULT_MIN_REDEEM_FEE_BPS: u64 = 50
+const MAX_REDEEM_FEE_BPS: u64 = 500
+const DEFAULT_MIN_DEBT: u64 = 5000000000
+const DEFAULT_DEBT_CEILING: u64 = 25000000000000
 const MAX_REDEEM_STEPS: u64 = 16
 const XUSD_MAX_SUPPLY: u64 = 100000000000000000
 
+// Core keys
 const ADMIN_KEY: string = "adm"
-const NOMINEE_KEY: string = "nom"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
 const ORACLE_KEY: string = "orc"
 const ORACLE_FEED_KEY: string = "ofd"
+const FEE_ROUTER_KEY: string = "frt"
 const XUSD_ASSET_KEY: string = "xua"
 const XEL_ASSET_KEY: string = "xa"
 const PAUSED_KEY: string = "pz"
+const SHUTDOWN_KEY: string = "shd"
+const SHUTDOWN_PRICE_KEY: string = "shp"
+const SHUTDOWN_SUPPLY_KEY: string = "shs"
+
+// Risk params
 const MIN_CR_KEY: string = "mcr"
+const LIQ_CR_KEY: string = "lcr"
+const RECOVERY_CR_KEY: string = "rcr"
 const LIQ_PENALTY_KEY: string = "lpn"
+const KEEPER_TIP_KEY: string = "ktp"
 const STABILITY_BPS_KEY: string = "sfb"
-const REDEEM_FEE_BPS_KEY: string = "rfb"
-const GRACE_TOPOS_KEY: string = "grp"
+const SP_YIELD_SPLIT_KEY: string = "sys"
+const MIN_REDEEM_FEE_KEY: string = "mrf"
+const BASE_RATE_BPS_KEY: string = "brb"
+const BASE_RATE_TOPO_KEY: string = "brt"
+const MIN_DEBT_KEY: string = "mdb"
+const DEBT_CEILING_KEY: string = "dcl"
+
+// Global accounting
 const FEE_INDEX_KEY: string = "idx"
 const FEE_LAST_TOPO_KEY: string = "flt"
 const VAULT_COUNT_KEY: string = "vc"
 const TOTAL_COLL_KEY: string = "tcl"
-const TOTAL_DEBT_KEY: string = "tdb"
+const TOTAL_SHARES_KEY: string = "tsh"
+const TOTAL_PRINC_KEY: string = "tpr"
+const BAD_DEBT_KEY: string = "bdd"
 const FEES_XEL_KEY: string = "fxl"
 const FEES_XUSD_KEY: string = "fxu"
 
+// O(1) redistribution accumulators (u128, scaled by FEE_SCALE)
+const L_COLL_KEY: string = "lcl"
+const L_SHARES_KEY: string = "lsh"
+const L_PRINC_KEY: string = "lpr"
+
+// O(1) Stability Pool state
+const SP_TOTAL_DEP_KEY: string = "spd"
+const SP_P_KEY: string = "spp"
+const SP_EPOCH_KEY: string = "spe"
+const SP_SCALE_KEY: string = "sps"
+const SP_ERR_LOSS_KEY: string = "sel"
+const SP_XEL_REWARDS_KEY: string = "sxr"
+const SP_XUSD_REWARDS_KEY: string = "sur"
+
+// Prefixes
 const VAULT_PREFIX: string = "v:"
+const SP_USER_PREFIX: string = "spu:"
+const SP_SNAP_PREFIX: string = "spn:"
 const RG_KEY: string = "rg"
 const BT_CR_NAMESPACE: bytes = b"cr_idx"
 
-// Events
-const EV_VAULT_OPENED: u64 = 1
-const EV_COLL_ADDED: u64 = 2
-const EV_BORROWED: u64 = 3
-const EV_REPAID: u64 = 4
-const EV_COLL_WITHDRAWN: u64 = 5
-const EV_LIQUIDATED: u64 = 6
-const EV_REDEEMED: u64 = 7
-const EV_PAUSED: u64 = 8
-const EV_XUSD_INIT: u64 = 9
+// RPC Events
+const EV_XUSD_INIT: u64 = 1
+const EV_VAULT_OPENED: u64 = 2
+const EV_COLL_ADDED: u64 = 3
+const EV_BORROWED: u64 = 4
+const EV_REPAID: u64 = 5
+const EV_COLL_WITHDRAWN: u64 = 6
+const EV_LIQUIDATED: u64 = 7
+const EV_REDEEMED: u64 = 8
+const EV_SP_DEPOSIT: u64 = 9
+const EV_SP_WITHDRAW: u64 = 10
+const EV_SP_CLAIM: u64 = 11
+const EV_FEES_FLUSHED: u64 = 12
+const EV_PAUSED: u64 = 13
+const EV_SHUTDOWN: u64 = 14
+const EV_SHUTDOWN_CLAIM: u64 = 15
+const EV_GOV_SET: u64 = 16
+const EV_GOV_LOCKED: u64 = 17
 
 // 0. Constructor
 hook constructor() -> u64 {
     let s: Storage = Storage::new()
-    let deployer: Address = Transaction::current().unwrap().source()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    let now: u64 = get_current_topoheight()
+
     s.store(ADMIN_KEY, deployer)
+    s.store(GOV_LOCKED_KEY, false)
     s.store(XEL_ASSET_KEY, get_xelis_asset())
     s.store(ORACLE_FEED_KEY, 0u64)
     s.store(PAUSED_KEY, false)
+    s.store(SHUTDOWN_KEY, false)
+    s.store(SHUTDOWN_PRICE_KEY, 0u64)
+    s.store(SHUTDOWN_SUPPLY_KEY, 0u64)
+
     s.store(MIN_CR_KEY, DEFAULT_MIN_CR_BPS)
+    s.store(LIQ_CR_KEY, DEFAULT_LIQ_CR_BPS)
+    s.store(RECOVERY_CR_KEY, DEFAULT_RECOVERY_CR_BPS)
     s.store(LIQ_PENALTY_KEY, DEFAULT_LIQ_PENALTY_BPS)
+    s.store(KEEPER_TIP_KEY, DEFAULT_KEEPER_TIP_BPS)
     s.store(STABILITY_BPS_KEY, DEFAULT_STABILITY_FEE_BPS)
-    s.store(REDEEM_FEE_BPS_KEY, DEFAULT_REDEEM_FEE_BPS)
-    s.store(GRACE_TOPOS_KEY, DEFAULT_GRACE_TOPOS)
-    s.store(FEE_INDEX_KEY, 1000000000000u64)
-    s.store(FEE_LAST_TOPO_KEY, get_current_topoheight())
+    s.store(SP_YIELD_SPLIT_KEY, DEFAULT_SP_YIELD_SPLIT_BPS)
+    s.store(MIN_REDEEM_FEE_KEY, DEFAULT_MIN_REDEEM_FEE_BPS)
+    s.store(BASE_RATE_BPS_KEY, 0u64)
+    s.store(BASE_RATE_TOPO_KEY, now)
+    s.store(MIN_DEBT_KEY, DEFAULT_MIN_DEBT)
+    s.store(DEBT_CEILING_KEY, DEFAULT_DEBT_CEILING)
+
+    s.store(FEE_INDEX_KEY, FEE_SCALE)
+    s.store(FEE_LAST_TOPO_KEY, now)
     s.store(VAULT_COUNT_KEY, 0u64)
     s.store(TOTAL_COLL_KEY, 0u64)
-    s.store(TOTAL_DEBT_KEY, 0u64)
+    s.store(TOTAL_SHARES_KEY, 0u64)
+    s.store(TOTAL_PRINC_KEY, 0u64)
+    s.store(BAD_DEBT_KEY, 0u64)
     s.store(FEES_XEL_KEY, 0u64)
     s.store(FEES_XUSD_KEY, 0u64)
+
+    s.store(L_COLL_KEY, 0u128)
+    s.store(L_SHARES_KEY, 0u128)
+    s.store(L_PRINC_KEY, 0u128)
+
+    s.store(SP_TOTAL_DEP_KEY, 0u64)
+    s.store(SP_P_KEY, SP_SCALE)
+    s.store(SP_EPOCH_KEY, 0u64)
+    s.store(SP_SCALE_KEY, 0u64)
+    s.store(SP_ERR_LOSS_KEY, 0u128)
+    s.store(SP_XEL_REWARDS_KEY, 0u64)
+    s.store(SP_XUSD_REWARDS_KEY, 0u64)
     return 0
 }
 
-// 1. Admin guard
-fn only_admin() {
+// 1. Governance guard (strictly get_contract_caller() == GOV_KEY once locked)
+fn only_gov() {
     let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
     let admin_opt: optional<Address> = s.load(ADMIN_KEY)
     require(admin_opt.is_some(), "noadmin")
     let caller_opt: optional<Address> = get_caller()
@@ -128,39 +237,81 @@ fn only_admin() {
     require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
 }
 
-// 2. Transient reentrancy lock enter (MemoryStorage — zero persistent gas)
+// 2. Bootstrap-only guard (permanently disabled after lock_governance)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 3. Transient reentrancy lock enter (MemoryStorage — zero persistent gas)
 fn enter_guard() {
     let m: MemoryStorage = MemoryStorage::new(false)
     require(m.has(RG_KEY) == false, "reentrant")
     m.store(RG_KEY, true)
 }
 
-// 3. Transient reentrancy lock exit
+// 4. Transient reentrancy lock exit
 fn exit_guard() {
     let m: MemoryStorage = MemoryStorage::new(false)
     let removed: optional<bool> = m.delete(RG_KEY)
     if removed.is_none() { }
 }
 
-// 4. Overflow-checked u64 addition
+// 5. Overflow-checked u64 addition
 fn checked_add(a: u64, b: u64) -> u64 {
     let sum: u128 = (a as u128) + (b as u128)
     require(sum <= 18446744073709551615u128, "ovf")
     return sum as u64
 }
 
-// 5. Vault field key ("v:<id>:<field>")
+// 6. Ceiling division on u128
+fn ceil_div_u128(n: u128, d: u128) -> u128 {
+    require(d > 0u128, "div0")
+    if n == 0u128 { return 0u128 }
+    return ((n - 1u128) / d) + 1u128
+}
+
+// 7. Overflow-safe floor(a * b / d) for d <= 1.8e19 (prevents u128 overflow in SP gains)
+fn mul_div_u128(a: u128, b: u128, d: u128) -> u128 {
+    require(d > 0u128, "div0")
+    let aq: u128 = a / d
+    let ar: u128 = a % d
+    let bq: u128 = b / d
+    let br: u128 = b % d
+    let part1: u128 = aq * b
+    let part2: u128 = ar * bq
+    let part3: u128 = (ar * br) / d
+    return part1 + part2 + part3
+}
+
+// 8. Vault field key
 fn vault_key(vid: u64, field: string) -> string {
     return VAULT_PREFIX + vid.to_string(10u32) + ":" + field
 }
 
-// 6. BTreeStore key ordered ascending by (coll_per_debt, vid) using big-endian bytes
-//    Price-independent so oracle price changes never invalidate index ordering.
-fn cr_key(cpd: u64, vid: u64) -> bytes {
-    return cpd.to_be_bytes() + vid.to_be_bytes()
+// 9. Stability Pool epoch/scale snapshot key ("x" for XEL, "u" for xUSD)
+fn sp_snap_key(epoch: u64, scale: u64, kind: string) -> string {
+    return SP_SNAP_PREFIX + epoch.to_string(10u32) + ":" + scale.to_string(10u32) + ":" + kind
 }
 
-// 7. Read fresh XEL/USD price directly from StakedOracle via ReadOnlyStorage
+// 10. Stability Pool user field key
+fn sp_user_key(who: Address, field: string) -> string {
+    return SP_USER_PREFIX + who.to_string() + ":" + field
+}
+
+// 11. BTreeStore key ordered ascending by (coll_per_share, vid)
+fn cr_key(cps: u64, vid: u64) -> bytes {
+    let k: bytes = cps.to_be_bytes()
+    k.extend(vid.to_be_bytes())
+    return k
+}
+
+// 12. Read fresh XEL/USD spot price directly from StakedOracle via ReadOnlyStorage
 fn read_xel_price() -> u64 {
     let s: Storage = Storage::new()
     let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
@@ -175,44 +326,66 @@ fn read_xel_price() -> u64 {
     let px: u64 = ro.load(pfx + "px").unwrap_or(0)
     require(px > 0, "noprice")
     let tp: u64 = ro.load(pfx + "tp").unwrap_or(0)
-    let ms: u64 = ro.load(pfx + "ms").unwrap_or(100)
+    let ms: u64 = ro.load(pfx + "ms").unwrap_or(360)
     require(get_current_topoheight() <= tp + ms, "stale")
     return px
 }
 
-// 8. Advance monotonic global stability-fee index
-fn update_fee_index() -> u64 {
+// 13. Advance monotonic global stability-fee index (u128, zero overflow)
+fn update_fee_index() -> u128 {
     let s: Storage = Storage::new()
     let cur_topo: u64 = get_current_topoheight()
     let last_topo: u64 = s.load(FEE_LAST_TOPO_KEY).unwrap_or(cur_topo)
-    let idx: u64 = s.load(FEE_INDEX_KEY).unwrap_or(1000000000000u64)
+    let idx: u128 = s.load(FEE_INDEX_KEY).unwrap_or(FEE_SCALE)
     if cur_topo > last_topo {
         let dt: u128 = (cur_topo - last_topo) as u128
         let rate_bps: u128 = s.load(STABILITY_BPS_KEY).unwrap_or(DEFAULT_STABILITY_FEE_BPS) as u128
-        let inc: u128 = (idx as u128) * rate_bps * dt / (BPS_SCALE * TOPOS_PER_YEAR)
-        let next_u128: u128 = (idx as u128) + inc
-        require(next_u128 <= 18446744073709551615u128, "ovf")
-        idx = next_u128 as u64
+        let inc: u128 = idx * rate_bps * dt / (BPS_SCALE * TOPOS_PER_YEAR)
+        idx = idx + inc
         s.store(FEE_INDEX_KEY, idx)
         s.store(FEE_LAST_TOPO_KEY, cur_topo)
     }
     return idx
 }
 
-// 9. Exact accrued debt (principal + stability fee interest)
-fn accrued_debt(vid: u64, now_idx: u64) -> u64 {
+// 14. Current decayed dynamic redemption baseRate in bps
+fn current_base_rate_bps() -> u64 {
     let s: Storage = Storage::new()
-    let principal: u64 = s.load(vault_key(vid, "db")).unwrap_or(0)
-    if principal == 0 { return 0 }
-    let open_idx: u64 = s.load(vault_key(vid, "di")).unwrap_or(now_idx)
-    let unpaid_int: u64 = s.load(vault_key(vid, "ui")).unwrap_or(0)
-    let grown: u128 = (principal as u128) * (now_idx as u128) / (open_idx as u128)
-    let total: u128 = grown + (unpaid_int as u128)
-    require(total <= 18446744073709551615u128, "ovf")
-    return total as u64
+    let br: u64 = s.load(BASE_RATE_BPS_KEY).unwrap_or(0)
+    let last_t: u64 = s.load(BASE_RATE_TOPO_KEY).unwrap_or(get_current_topoheight())
+    let now: u64 = get_current_topoheight()
+    if now <= last_t || br == 0 { return br }
+    let elapsed: u64 = now - last_t
+    if elapsed >= BASE_RATE_DECAY_TOPOS { return 0 }
+    let rem: u128 = (br as u128) * ((BASE_RATE_DECAY_TOPOS - elapsed) as u128) / (BASE_RATE_DECAY_TOPOS as u128)
+    return rem as u64
 }
 
-// 10. Collateral ratio in basis points (u64::MAX if debt == 0)
+// 15. Exact debt for `shares` at `now_idx` (ceiling rounding protects protocol)
+fn debt_of_shares(shares: u64, now_idx: u128) -> u64 {
+    if shares == 0 { return 0 }
+    let d: u128 = ceil_div_u128((shares as u128) * now_idx, FEE_SCALE)
+    require(d <= 18446744073709551615u128, "ovf")
+    return d as u64
+}
+
+// 16. Shares minted when borrowing `amount` xUSD at `now_idx` (ceiling rounding)
+fn shares_for_amount(amount: u64, now_idx: u128) -> u64 {
+    if amount == 0 { return 0 }
+    let sh: u128 = ceil_div_u128((amount as u128) * FEE_SCALE, now_idx)
+    require(sh <= 18446744073709551615u128, "ovf")
+    return sh as u64
+}
+
+// 17. Split a payment into (interest_paid, principal_paid) — ONLY principal is burned!
+fn split_payment(pay: u64, debt: u64, principal: u64) -> (u64, u64) {
+    let interest_due: u64 = debt > principal ? debt - principal : 0
+    let interest_paid: u64 = pay < interest_due ? pay : interest_due
+    let principal_paid: u64 = pay - interest_paid
+    return (interest_paid, principal_paid)
+}
+
+// 18. Collateral ratio in basis points (u64::MAX when debt == 0)
 fn cr_bps(coll: u64, debt: u64, price: u64) -> u64 {
     if debt == 0 { return 18446744073709551615u64 }
     let ratio: u128 = (coll as u128) * (price as u128) * BPS_SCALE / ((debt as u128) * PRICE_DECIMALS)
@@ -220,16 +393,75 @@ fn cr_bps(coll: u64, debt: u64, price: u64) -> u64 {
     return ratio as u64
 }
 
-// 11. Price-independent collateral-per-debt ratio scaled by PRICE_DECIMALS
-fn coll_per_debt(coll: u64, debt: u64) -> u64 {
-    if debt == 0 { return 18446744073709551615u64 }
-    let ratio: u128 = (coll as u128) * PRICE_DECIMALS / (debt as u128)
+// 19. Price- AND time-independent collateral-per-share ratio scaled by FEE_SCALE
+fn coll_per_share(coll: u64, shares: u64) -> u64 {
+    if shares == 0 { return 18446744073709551615u64 }
+    let ratio: u128 = (coll as u128) * FEE_SCALE / (shares as u128)
     if ratio > 18446744073709551615u128 { return 18446744073709551615u64 }
     return ratio as u64
 }
 
-// 12. Re-index vault in BTreeStore sorted by (coll_per_debt, vid)
-fn reindex_vault(vid: u64, coll: u64, debt: u64) {
+// 20. True if global system TCR < recovery_cr_bps
+fn is_recovery_mode(price: u64, now_idx: u128) -> bool {
+    let s: Storage = Storage::new()
+    let tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+    if tsh == 0 { return false }
+    let total_debt: u64 = debt_of_shares(tsh, now_idx)
+    let total_coll: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+    let rec_cr: u64 = s.load(RECOVERY_CR_KEY).unwrap_or(DEFAULT_RECOVERY_CR_BPS)
+    return cr_bps(total_coll, total_debt, price) < rec_cr
+}
+
+// 21. Lazily apply O(1) redistributed collateral, debt shares, and principal to vault
+fn settle_redistribution(vid: u64) {
+    let s: Storage = Storage::new()
+    let sh: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let l_coll: u128 = s.load(L_COLL_KEY).unwrap_or(0u128)
+    let l_sh: u128 = s.load(L_SHARES_KEY).unwrap_or(0u128)
+    let l_pr: u128 = s.load(L_PRINC_KEY).unwrap_or(0u128)
+    if sh > 0 {
+        let rc: u128 = s.load(vault_key(vid, "rc")).unwrap_or(0u128)
+        let rd: u128 = s.load(vault_key(vid, "rd")).unwrap_or(0u128)
+        let rp: u128 = s.load(vault_key(vid, "rp")).unwrap_or(0u128)
+        if l_coll > rc || l_sh > rd || l_pr > rp {
+            let add_c: u64 = (((sh as u128) * (l_coll - rc)) / FEE_SCALE) as u64
+            let add_s: u64 = (((sh as u128) * (l_sh - rd)) / FEE_SCALE) as u64
+            let add_p: u64 = (((sh as u128) * (l_pr - rp)) / FEE_SCALE) as u64
+            let cur_c: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+            let cur_p: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+            s.store(vault_key(vid, "cl"), checked_add(cur_c, add_c))
+            s.store(vault_key(vid, "sh"), checked_add(sh, add_s))
+            s.store(vault_key(vid, "pr"), checked_add(cur_p, add_p))
+        }
+    }
+    s.store(vault_key(vid, "rc"), l_coll)
+    s.store(vault_key(vid, "rd"), l_sh)
+    s.store(vault_key(vid, "rp"), l_pr)
+}
+
+// 22. Read-only preview of vault (coll, shares, principal) incl. pending redistribution
+fn preview_vault(vid: u64) -> (u64, u64, u64) {
+    let s: Storage = Storage::new()
+    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+    let sh: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let pr: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+    if sh > 0 {
+        let l_coll: u128 = s.load(L_COLL_KEY).unwrap_or(0u128)
+        let l_sh: u128 = s.load(L_SHARES_KEY).unwrap_or(0u128)
+        let l_pr: u128 = s.load(L_PRINC_KEY).unwrap_or(0u128)
+        let rc: u128 = s.load(vault_key(vid, "rc")).unwrap_or(0u128)
+        let rd: u128 = s.load(vault_key(vid, "rd")).unwrap_or(0u128)
+        let rp: u128 = s.load(vault_key(vid, "rp")).unwrap_or(0u128)
+        let sh0: u64 = sh + 0
+        if l_coll > rc { coll = checked_add(coll, (((sh0 as u128) * (l_coll - rc)) / FEE_SCALE) as u64) }
+        if l_sh > rd { sh = checked_add(sh, (((sh0 as u128) * (l_sh - rd)) / FEE_SCALE) as u64) }
+        if l_pr > rp { pr = checked_add(pr, (((sh0 as u128) * (l_pr - rp)) / FEE_SCALE) as u64) }
+    }
+    return (coll, sh, pr)
+}
+
+// 23. Re-index vault in BTreeStore sorted by (coll_per_share, vid)
+fn reindex_vault(vid: u64, coll: u64, shares: u64) {
     let s: Storage = Storage::new()
     let bt: BTreeStore = BTreeStore::new(BT_CR_NAMESPACE)
     let old_opt: optional<bytes> = s.load(vault_key(vid, "bk"))
@@ -237,9 +469,9 @@ fn reindex_vault(vid: u64, coll: u64, debt: u64) {
         let removed: bool = bt.delete(old_opt.expect("guarded"))
         if !removed { }
     }
-    if debt > 0 && coll > 0 {
-        let cpd: u64 = coll_per_debt(coll, debt)
-        let nk: bytes = cr_key(cpd, vid)
+    if shares > 0 && coll > 0 {
+        let cps: u64 = coll_per_share(coll, shares)
+        let nk: bytes = cr_key(cps, vid)
         bt.insert(nk, vid)
         s.store(vault_key(vid, "bk"), nk)
     } else {
@@ -247,7 +479,7 @@ fn reindex_vault(vid: u64, coll: u64, debt: u64) {
     }
 }
 
-// 13. Remove vault from BTreeStore index
+// 24. Remove vault from BTreeStore index
 fn remove_index(vid: u64) {
     let s: Storage = Storage::new()
     let old_opt: optional<bytes> = s.load(vault_key(vid, "bk"))
@@ -259,28 +491,150 @@ fn remove_index(vid: u64) {
     }
 }
 
-// 14. Create native mintable xUSD asset (one-time, admin)
+// 25. Compute a Stability Pool depositor's compounded remaining xUSD deposit
+fn sp_compounded_deposit(who: Address) -> u64 {
+    let s: Storage = Storage::new()
+    let init_dep: u64 = s.load(sp_user_key(who, "dp")).unwrap_or(0)
+    if init_dep == 0 { return 0 }
+    let u_ep: u64 = s.load(sp_user_key(who, "ep")).unwrap_or(0)
+    let c_ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+    if u_ep < c_ep { return 0 }
+    let u_sc: u64 = s.load(sp_user_key(who, "sc")).unwrap_or(0)
+    let c_sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+    let u_p: u128 = s.load(sp_user_key(who, "p")).unwrap_or(SP_SCALE)
+    let c_p: u128 = s.load(SP_P_KEY).unwrap_or(SP_SCALE)
+    if u_p == 0u128 { return 0 }
+    if c_sc == u_sc {
+        return mul_div_u128(init_dep as u128, c_p, u_p) as u64
+    }
+    if c_sc == u_sc + 1 {
+        return mul_div_u128(init_dep as u128, c_p, u_p * SP_SCALE_FACTOR) as u64
+    }
+    return 0
+}
+
+// 26. Compute accrued (xel_gain, xusd_yield) for a Stability Pool depositor
+fn sp_calc_gains(who: Address, kind: string) -> u64 {
+    let s: Storage = Storage::new()
+    let init_dep: u64 = s.load(sp_user_key(who, "dp")).unwrap_or(0)
+    if init_dep == 0 { return 0 }
+    let u_ep: u64 = s.load(sp_user_key(who, "ep")).unwrap_or(0)
+    let u_sc: u64 = s.load(sp_user_key(who, "sc")).unwrap_or(0)
+    let u_p: u128 = s.load(sp_user_key(who, "p")).unwrap_or(SP_SCALE)
+    if u_p == 0u128 { return 0 }
+    let u_s: u128 = s.load(sp_user_key(who, kind)).unwrap_or(0u128)
+    let first_s: u128 = s.load(sp_snap_key(u_ep, u_sc, kind)).unwrap_or(0u128)
+    let next_s: u128 = s.load(sp_snap_key(u_ep, u_sc + 1, kind)).unwrap_or(0u128)
+    let first_diff: u128 = first_s > u_s ? first_s - u_s : 0u128
+    let total_diff: u128 = first_diff + (next_s / SP_SCALE_FACTOR)
+    if total_diff == 0u128 { return 0 }
+    return mul_div_u128(init_dep as u128, total_diff, u_p * SP_SCALE) as u64
+}
+
+// 27. Route stability-fee interest xUSD between Stability Pool yield & FeeRouter
+fn sp_credit_xusd_yield(interest_paid: u64) {
+    if interest_paid == 0 { return }
+    let s: Storage = Storage::new()
+    let sp_dep: u64 = s.load(SP_TOTAL_DEP_KEY).unwrap_or(0)
+    let split_bps: u64 = s.load(SP_YIELD_SPLIT_KEY).unwrap_or(DEFAULT_SP_YIELD_SPLIT_BPS)
+    let to_sp: u64 = sp_dep > 0 ? (((interest_paid as u128) * (split_bps as u128) / BPS_SCALE) as u64) : 0
+    let to_router: u64 = interest_paid - to_sp
+    if to_sp > 0 {
+        let ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+        let sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+        let p: u128 = s.load(SP_P_KEY).unwrap_or(SP_SCALE)
+        let inc_u: u128 = mul_div_u128(to_sp as u128, p * SP_SCALE, sp_dep as u128)
+        let cur_su: u128 = s.load(sp_snap_key(ep, sc, "u")).unwrap_or(0u128)
+        s.store(sp_snap_key(ep, sc, "u"), cur_su + inc_u)
+        s.store(SP_XUSD_REWARDS_KEY, checked_add(s.load(SP_XUSD_REWARDS_KEY).unwrap_or(0), to_sp))
+    }
+    if to_router > 0 {
+        s.store(FEES_XUSD_KEY, checked_add(s.load(FEES_XUSD_KEY).unwrap_or(0), to_router))
+    }
+}
+
+// 28. Apply one liquidation offset (debt_offset, coll_to_sp) to the Stability Pool O(1)
+fn sp_credit_liquidation(debt_offset: u64, coll_to_sp: u64) {
+    let s: Storage = Storage::new()
+    let total_dep: u64 = s.load(SP_TOTAL_DEP_KEY).unwrap_or(0)
+    if total_dep == 0 || debt_offset == 0 { return }
+
+    let ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+    let sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+    let p: u128 = s.load(SP_P_KEY).unwrap_or(SP_SCALE)
+
+    if coll_to_sp > 0 {
+        let inc_x: u128 = mul_div_u128(coll_to_sp as u128, p * SP_SCALE, total_dep as u128)
+        let cur_sx: u128 = s.load(sp_snap_key(ep, sc, "x")).unwrap_or(0u128)
+        s.store(sp_snap_key(ep, sc, "x"), cur_sx + inc_x)
+        s.store(SP_XEL_REWARDS_KEY, checked_add(s.load(SP_XEL_REWARDS_KEY).unwrap_or(0), coll_to_sp))
+    }
+
+    let loss_num: u128 = (debt_offset as u128) * SP_SCALE + s.load(SP_ERR_LOSS_KEY).unwrap_or(0u128)
+    let loss_per_unit: u128 = loss_num / (total_dep as u128)
+    s.store(SP_ERR_LOSS_KEY, loss_num % (total_dep as u128))
+
+    if loss_per_unit >= SP_SCALE || debt_offset >= total_dep {
+        // Complete pool depletion — advance epoch (old snapshots stay intact for claimers!)
+        s.store(SP_TOTAL_DEP_KEY, 0u64)
+        s.store(SP_EPOCH_KEY, ep + 1)
+        s.store(SP_SCALE_KEY, 0u64)
+        s.store(SP_P_KEY, SP_SCALE)
+        s.store(SP_ERR_LOSS_KEY, 0u128)
+        return
+    }
+
+    s.store(SP_TOTAL_DEP_KEY, total_dep - debt_offset)
+    let new_p: u128 = (p * (SP_SCALE - loss_per_unit)) / SP_SCALE
+    if new_p == 0u128 {
+        s.store(SP_EPOCH_KEY, ep + 1)
+        s.store(SP_SCALE_KEY, 0u64)
+        s.store(SP_P_KEY, SP_SCALE)
+    } else if new_p < SP_SCALE_THRESH {
+        s.store(SP_SCALE_KEY, sc + 1)
+        s.store(SP_P_KEY, new_p * SP_SCALE_FACTOR)
+    } else {
+        s.store(SP_P_KEY, new_p)
+    }
+}
+
+// 29. Settle a user's SP position and return (compounded_dep, xel_gain, xusd_gain)
+fn sp_settle_user(who: Address) -> (u64, u64, u64) {
+    let s: Storage = Storage::new()
+    let comp: u64 = sp_compounded_deposit(who)
+    let xg: u64 = sp_calc_gains(who, "x")
+    let ug: u64 = sp_calc_gains(who, "u")
+    let sxr: u64 = s.load(SP_XEL_REWARDS_KEY).unwrap_or(0)
+    let sur: u64 = s.load(SP_XUSD_REWARDS_KEY).unwrap_or(0)
+    let xel_pay: u64 = xg < sxr ? xg : sxr
+    let xusd_pay: u64 = ug < sur ? ug : sur
+    if xel_pay > 0 { s.store(SP_XEL_REWARDS_KEY, sxr - xel_pay) }
+    if xusd_pay > 0 { s.store(SP_XUSD_REWARDS_KEY, sur - xusd_pay) }
+    return (comp, xel_pay, xusd_pay)
+}
+
+// 30. Create native mintable xUSD asset (one-time, bootstrap only)
 entry init_xusd(asset_id: u64) -> u64 {
-    only_admin()
+    only_bootstrap()
     let s: Storage = Storage::new()
     require(s.load(XUSD_ASSET_KEY).is_none(), "exists")
     let a_opt: optional<Asset> = Asset::create(
         asset_id,
         "XELIS USD",
-        "xUSD",
+        "XUSD",
         8u8,
         MaxSupplyMode::Mintable { max_supply: XUSD_MAX_SUPPLY }
     )
     require(a_opt.is_some(), "assetfail")
     let xusd: Hash = a_opt.expect("guarded").get_hash()
     s.store(XUSD_ASSET_KEY, xusd)
-    emit_event(EV_XUSD_INIT, [xusd.to_hex()])
+    fire_rpc_event(EV_XUSD_INIT, [xusd.to_hex()])
     return 0
 }
 
-// 15. Configure StakedOracle contract hash & feed ID
+// 31. Bootstrap set_oracle (before lock_governance)
 entry set_oracle(oracle: Hash, feed_id: u64) -> u64 {
-    only_admin()
+    only_bootstrap()
     require(oracle != Hash::zero(), "badoracle")
     let s: Storage = Storage::new()
     s.store(ORACLE_KEY, oracle)
@@ -288,10 +642,39 @@ entry set_oracle(oracle: Hash, feed_id: u64) -> u64 {
     return 0
 }
 
-// 16. Open a new CDP vault by depositing native XEL collateral
+// 32. Bootstrap set_fee_router (before lock_governance)
+entry set_fee_router(router: Hash) -> u64 {
+    only_bootstrap()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    return 0
+}
+
+// 33. Bootstrap set_governance (before lock_governance)
+entry set_governance(gov: Hash) -> u64 {
+    only_bootstrap()
+    require(gov != Hash::zero(), "badgov")
+    Storage::new().store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 34. Permanently lock governance contract (removes EOA admin override forever)
+entry lock_governance() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    s.store(GOV_LOCKED_KEY, true)
+    s.delete(ADMIN_KEY)
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    return 0
+}
+
+// 35. Open a new CDP vault by depositing native XEL collateral
 entry open_vault() -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "walletonly")
@@ -302,59 +685,60 @@ entry open_vault() -> u64 {
     require(dep > 0, "nodep")
 
     let vid: u64 = s.load(VAULT_COUNT_KEY).unwrap_or(0)
-    let now_idx: u64 = update_fee_index()
+    let now_idx: u128 = update_fee_index()
+    if now_idx == 0u128 { }
     s.store(vault_key(vid, "ow"), caller)
     s.store(vault_key(vid, "cl"), dep)
-    s.store(vault_key(vid, "db"), 0u64)
-    s.store(vault_key(vid, "ui"), 0u64)
-    s.store(vault_key(vid, "di"), now_idx)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
+    s.store(vault_key(vid, "sh"), 0u64)
+    s.store(vault_key(vid, "pr"), 0u64)
+    s.store(vault_key(vid, "rc"), s.load(L_COLL_KEY).unwrap_or(0u128))
+    s.store(vault_key(vid, "rd"), s.load(L_SHARES_KEY).unwrap_or(0u128))
+    s.store(vault_key(vid, "rp"), s.load(L_PRINC_KEY).unwrap_or(0u128))
     s.store(vault_key(vid, "li"), false)
     s.store(VAULT_COUNT_KEY, vid + 1)
 
     let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
     s.store(TOTAL_COLL_KEY, checked_add(tc, dep))
-    emit_event(EV_VAULT_OPENED, [vid.to_string(10u32), dep.to_string(10u32)])
+    fire_rpc_event(EV_VAULT_OPENED, [vid.to_string(10u32), caller.to_string(), dep.to_string(10u32)])
     exit_guard()
-    return vid
+    return 0
 }
 
-// 17. Add XEL collateral to an existing vault
+// 36. Add XEL collateral to an existing vault
 entry add_collateral(vid: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "walletonly")
     let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
-    require(ow_opt.is_some(), "novault")
-    require(ow_opt.expect("guarded") == caller_opt.expect("guarded"), "notowner")
-    let is_liqd: bool = s.load(vault_key(vid, "li")).unwrap_or(false)
-    require(!is_liqd, "liqd")
+    require(ow_opt.is_some() && ow_opt.expect("guarded") == caller_opt.expect("guarded"), "notowner")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
 
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
     let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
     require(dep > 0, "nodep")
 
-    let now_idx: u64 = update_fee_index()
+    let unused_idx: u128 = update_fee_index()
+    if unused_idx == 0u128 { }
+    settle_redistribution(vid)
     let new_coll: u64 = checked_add(s.load(vault_key(vid, "cl")).unwrap_or(0), dep)
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
     s.store(vault_key(vid, "cl"), new_coll)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
-    let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
-    s.store(TOTAL_COLL_KEY, checked_add(tc, dep))
-
-    let debt: u64 = accrued_debt(vid, now_idx)
-    if debt > 0 {
-        reindex_vault(vid, new_coll, debt)
+    s.store(TOTAL_COLL_KEY, checked_add(s.load(TOTAL_COLL_KEY).unwrap_or(0), dep))
+    if shares > 0 {
+        reindex_vault(vid, new_coll, shares)
     }
-    emit_event(EV_COLL_ADDED, [vid.to_string(10u32), dep.to_string(10u32)])
+    fire_rpc_event(EV_COLL_ADDED, [vid.to_string(10u32), dep.to_string(10u32), new_coll.to_string(10u32)])
     exit_guard()
-    return new_coll
+    return 0
 }
 
-// 18. Mint & borrow xUSD against XEL collateral (enforces min_cr)
+// 37. Mint & borrow xUSD (enforces MCR, Recovery Mode, MIN_DEBT, and debt ceiling)
 entry borrow(vid: u64, amount: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
     require(amount > 0, "badamt")
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
@@ -365,20 +749,28 @@ entry borrow(vid: u64, amount: u64) -> u64 {
     require(caller_opt.is_some(), "walletonly")
     let caller: Address = caller_opt.expect("guarded")
     let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
-    require(ow_opt.is_some(), "novault")
-    require(ow_opt.expect("guarded") == caller, "notowner")
-    let is_liqd: bool = s.load(vault_key(vid, "li")).unwrap_or(false)
-    require(!is_liqd, "liqd")
+    require(ow_opt.is_some() && ow_opt.expect("guarded") == caller, "notowner")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
 
-    let now_idx: u64 = update_fee_index()
+    let now_idx: u128 = update_fee_index()
     let price: u64 = read_xel_price()
-    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
-    let cur_debt: u64 = accrued_debt(vid, now_idx)
-    let principal: u64 = s.load(vault_key(vid, "db")).unwrap_or(0)
-    let new_principal: u64 = checked_add(principal, amount)
-    let unpaid_int: u64 = cur_debt >= principal ? cur_debt - principal : 0
-    let new_debt: u64 = checked_add(new_principal, unpaid_int)
+    require(!is_recovery_mode(price, now_idx), "recovery")
 
+    let tp: u64 = checked_add(s.load(TOTAL_PRINC_KEY).unwrap_or(0), amount)
+    let ceiling: u64 = s.load(DEBT_CEILING_KEY).unwrap_or(DEFAULT_DEBT_CEILING)
+    require(tp <= ceiling, "ceiling")
+
+    settle_redistribution(vid)
+    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+    let cur_sh: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let cur_pr: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+    let add_sh: u64 = shares_for_amount(amount, now_idx)
+    let new_sh: u64 = checked_add(cur_sh, add_sh)
+    let new_pr: u64 = checked_add(cur_pr, amount)
+    let new_debt: u64 = debt_of_shares(new_sh, now_idx)
+
+    let min_debt: u64 = s.load(MIN_DEBT_KEY).unwrap_or(DEFAULT_MIN_DEBT)
+    require(new_debt >= min_debt, "mindebt")
     let min_cr: u64 = s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS)
     require(cr_bps(coll, new_debt, price) >= min_cr, "undercol")
 
@@ -387,25 +779,24 @@ entry borrow(vid: u64, amount: u64) -> u64 {
     let ok_mint: bool = asset_opt.expect("guarded").mint(amount)
     require(ok_mint, "mintfail")
 
-    s.store(vault_key(vid, "db"), new_principal)
-    s.store(vault_key(vid, "ui"), unpaid_int)
-    s.store(vault_key(vid, "di"), now_idx)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
-    let td: u64 = s.load(TOTAL_DEBT_KEY).unwrap_or(0)
-    s.store(TOTAL_DEBT_KEY, checked_add(td, amount))
-    reindex_vault(vid, coll, new_debt)
+    s.store(vault_key(vid, "sh"), new_sh)
+    s.store(vault_key(vid, "pr"), new_pr)
+    s.store(TOTAL_SHARES_KEY, checked_add(s.load(TOTAL_SHARES_KEY).unwrap_or(0), add_sh))
+    s.store(TOTAL_PRINC_KEY, tp)
+    reindex_vault(vid, coll, new_sh)
 
     let ok_tx: bool = transfer(caller, amount, xusd_hash)
     require(ok_tx, "txfail")
-    emit_event(EV_BORROWED, [vid.to_string(10u32), amount.to_string(10u32)])
+    fire_rpc_event(EV_BORROWED, [vid.to_string(10u32), amount.to_string(10u32), new_debt.to_string(10u32)])
     exit_guard()
-    return new_debt
+    return 0
 }
 
-// 19. Repay xUSD debt (ALWAYS allowed even while paused; burns natively)
+// 38. Repay xUSD debt (ALWAYS allowed while not shutdown; burns PRINCIPAL ONLY)
 entry repay(vid: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
     require(xusd_opt.is_some(), "noxusd")
     let xusd_hash: Hash = xusd_opt.expect("guarded")
@@ -413,83 +804,91 @@ entry repay(vid: u64) -> u64 {
     require(caller_opt.is_some(), "walletonly")
     let caller: Address = caller_opt.expect("guarded")
     require(s.load(vault_key(vid, "ow")).is_some(), "novault")
-    let is_liqd: bool = s.load(vault_key(vid, "li")).unwrap_or(false)
-    require(!is_liqd, "liqd")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
 
     let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
     require(dep > 0, "nodep")
 
-    let now_idx: u64 = update_fee_index()
-    let debt: u64 = accrued_debt(vid, now_idx)
-    require(debt > 0, "nodebt")
+    let now_idx: u128 = update_fee_index()
+    settle_redistribution(vid)
+    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let principal: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+    let debt: u64 = debt_of_shares(shares, now_idx)
+    require(debt > 0 && shares > 0, "nodebt")
 
     let pay: u64 = dep < debt ? dep : debt
     let refund: u64 = dep - pay
-    let principal: u64 = s.load(vault_key(vid, "db")).unwrap_or(0)
-    let interest_due: u64 = debt >= principal ? debt - principal : 0
+    let (interest_paid, principal_paid) = split_payment(pay, debt, principal)
 
-    let new_unpaid_int: u64 = 0
-    let principal_paid: u64 = 0
-    if pay >= interest_due {
-        principal_paid = pay - interest_due
-    } else {
-        new_unpaid_int = interest_due - pay
+    let shares_paid: u64 = pay == debt ? shares : (((pay as u128) * (shares as u128) / (debt as u128)) as u64)
+    if pay < debt && shares_paid == shares { shares_paid = shares - 1 }
+    let new_sh: u64 = shares - shares_paid
+    let new_pr: u64 = principal - principal_paid
+    let new_debt: u64 = debt_of_shares(new_sh, now_idx)
+
+    let min_debt: u64 = s.load(MIN_DEBT_KEY).unwrap_or(DEFAULT_MIN_DEBT)
+    if new_debt > 0 {
+        require(new_debt >= min_debt, "mindebt")
     }
-    let new_principal: u64 = principal - principal_paid
-    let new_debt: u64 = checked_add(new_principal, new_unpaid_int)
 
-    s.store(vault_key(vid, "db"), new_principal)
-    s.store(vault_key(vid, "ui"), new_unpaid_int)
-    s.store(vault_key(vid, "di"), now_idx)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
-    let td: u64 = s.load(TOTAL_DEBT_KEY).unwrap_or(0)
-    s.store(TOTAL_DEBT_KEY, td >= principal_paid ? td - principal_paid : 0)
+    s.store(vault_key(vid, "sh"), new_sh)
+    s.store(vault_key(vid, "pr"), new_pr)
+    let tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+    s.store(TOTAL_SHARES_KEY, tsh >= shares_paid ? tsh - shares_paid : 0)
+    let tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+    s.store(TOTAL_PRINC_KEY, tpr >= principal_paid ? tpr - principal_paid : 0)
 
-    if new_debt == 0 {
+    if new_sh == 0 {
         remove_index(vid)
     } else {
-        let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
-        reindex_vault(vid, coll, new_debt)
+        reindex_vault(vid, coll, new_sh)
     }
 
-    let ok_burn: bool = burn(pay, xusd_hash)
-    require(ok_burn, "burnfail")
+    if interest_paid > 0 {
+        sp_credit_xusd_yield(interest_paid)
+    }
+    if principal_paid > 0 {
+        let ok_burn: bool = burn(principal_paid, xusd_hash)
+        require(ok_burn, "burnfail")
+    }
     if refund > 0 {
         let ok_ref: bool = transfer(caller, refund, xusd_hash)
         require(ok_ref, "txfail")
     }
-    emit_event(EV_REPAID, [vid.to_string(10u32), pay.to_string(10u32)])
+    fire_rpc_event(EV_REPAID, [vid.to_string(10u32), pay.to_string(10u32), interest_paid.to_string(10u32), principal_paid.to_string(10u32)])
     exit_guard()
-    return new_debt
+    return 0
 }
 
-// 20. Withdraw XEL collateral (always allowed when solvent / debt == 0)
+// 39. Withdraw XEL collateral (always allowed when solvent or debt == 0)
 entry withdraw_collateral(vid: u64, amount: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     require(amount > 0, "badamt")
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "walletonly")
     let caller: Address = caller_opt.expect("guarded")
     let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
-    require(ow_opt.is_some(), "novault")
-    require(ow_opt.expect("guarded") == caller, "notowner")
+    require(ow_opt.is_some() && ow_opt.expect("guarded") == caller, "notowner")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
 
+    let now_idx: u128 = update_fee_index()
+    settle_redistribution(vid)
     let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
     require(amount <= coll, "inscoll")
     let new_coll: u64 = coll - amount
-
-    let now_idx: u64 = update_fee_index()
-    let debt: u64 = accrued_debt(vid, now_idx)
-    if debt > 0 {
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    if shares > 0 {
         let price: u64 = read_xel_price()
+        let debt: u64 = debt_of_shares(shares, now_idx)
         let min_cr: u64 = s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS)
         require(cr_bps(new_coll, debt, price) >= min_cr, "undercol")
-        reindex_vault(vid, new_coll, debt)
+        reindex_vault(vid, new_coll, shares)
     }
 
     s.store(vault_key(vid, "cl"), new_coll)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
     let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
     require(tc >= amount, "accerr")
     s.store(TOTAL_COLL_KEY, tc - amount)
@@ -497,16 +896,247 @@ entry withdraw_collateral(vid: u64, amount: u64) -> u64 {
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
     let ok: bool = transfer(caller, amount, xel)
     require(ok, "txfail")
-    emit_event(EV_COLL_WITHDRAWN, [vid.to_string(10u32), amount.to_string(10u32)])
+    fire_rpc_event(EV_COLL_WITHDRAWN, [vid.to_string(10u32), amount.to_string(10u32), new_coll.to_string(10u32)])
     exit_guard()
-    return new_coll
+    return 0
 }
 
-// 21. Liquidate an undercollateralized vault (FIXED: real xUSD deposit + burn,
-//     exact u128 seizure formula, preserves unpaid accrued interest)
+// 40. Deposit xUSD into Stability Pool (earns XEL liquidation gains + xUSD yield)
+entry sp_deposit() -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let (comp, xel_gain, xusd_gain) = sp_settle_user(caller)
+    let new_dep: u64 = checked_add(comp, dep)
+    let ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+    let sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+
+    s.store(sp_user_key(caller, "dp"), new_dep)
+    s.store(sp_user_key(caller, "p"), s.load(SP_P_KEY).unwrap_or(SP_SCALE))
+    s.store(sp_user_key(caller, "x"), s.load(sp_snap_key(ep, sc, "x")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "u"), s.load(sp_snap_key(ep, sc, "u")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "ep"), ep)
+    s.store(sp_user_key(caller, "sc"), sc)
+    s.store(SP_TOTAL_DEP_KEY, checked_add(s.load(SP_TOTAL_DEP_KEY).unwrap_or(0), dep))
+
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    if xel_gain > 0 {
+        let ok_x: bool = transfer(caller, xel_gain, xel)
+        require(ok_x, "txfail")
+    }
+    if xusd_gain > 0 {
+        let ok_u: bool = transfer(caller, xusd_gain, xusd_hash)
+        require(ok_u, "txfail")
+    }
+    fire_rpc_event(EV_SP_DEPOSIT, [caller.to_string(), dep.to_string(10u32), new_dep.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 41. Withdraw xUSD from Stability Pool (always allowed even while paused/shutdown)
+entry sp_withdraw(amount: u64) -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(amount > 0, "badamt")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let (comp, xel_gain, xusd_gain) = sp_settle_user(caller)
+    require(comp > 0 || xel_gain > 0 || xusd_gain > 0, "nothing")
+    let w_amt: u64 = amount < comp ? amount : comp
+    let rem_dep: u64 = comp - w_amt
+
+    let ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+    let sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+    s.store(sp_user_key(caller, "dp"), rem_dep)
+    s.store(sp_user_key(caller, "p"), s.load(SP_P_KEY).unwrap_or(SP_SCALE))
+    s.store(sp_user_key(caller, "x"), s.load(sp_snap_key(ep, sc, "x")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "u"), s.load(sp_snap_key(ep, sc, "u")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "ep"), ep)
+    s.store(sp_user_key(caller, "sc"), sc)
+
+    let sp_tot: u64 = s.load(SP_TOTAL_DEP_KEY).unwrap_or(0)
+    let pay_dep: u64 = w_amt < sp_tot ? w_amt : sp_tot
+    s.store(SP_TOTAL_DEP_KEY, sp_tot - pay_dep)
+
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    if xel_gain > 0 {
+        let ok_x: bool = transfer(caller, xel_gain, xel)
+        require(ok_x, "txfail")
+    }
+    let total_xusd: u64 = checked_add(pay_dep, xusd_gain)
+    if total_xusd > 0 {
+        let ok_u: bool = transfer(caller, total_xusd, xusd_hash)
+        require(ok_u, "txfail")
+    }
+    fire_rpc_event(EV_SP_WITHDRAW, [caller.to_string(), pay_dep.to_string(10u32), xel_gain.to_string(10u32), xusd_gain.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 42. Claim accrued Stability Pool XEL + xUSD gains without altering principal
+entry sp_claim() -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let (comp, xel_gain, xusd_gain) = sp_settle_user(caller)
+    require(xel_gain > 0 || xusd_gain > 0, "nothing")
+
+    let ep: u64 = s.load(SP_EPOCH_KEY).unwrap_or(0)
+    let sc: u64 = s.load(SP_SCALE_KEY).unwrap_or(0)
+    s.store(sp_user_key(caller, "dp"), comp)
+    s.store(sp_user_key(caller, "p"), s.load(SP_P_KEY).unwrap_or(SP_SCALE))
+    s.store(sp_user_key(caller, "x"), s.load(sp_snap_key(ep, sc, "x")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "u"), s.load(sp_snap_key(ep, sc, "u")).unwrap_or(0u128))
+    s.store(sp_user_key(caller, "ep"), ep)
+    s.store(sp_user_key(caller, "sc"), sc)
+
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    if xel_gain > 0 {
+        let ok_x: bool = transfer(caller, xel_gain, xel)
+        require(ok_x, "txfail")
+    }
+    if xusd_gain > 0 {
+        let ok_u: bool = transfer(caller, xusd_gain, xusd_hash)
+        require(ok_u, "txfail")
+    }
+    fire_rpc_event(EV_SP_CLAIM, [caller.to_string(), xel_gain.to_string(10u32), xusd_gain.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 43. Permissionless liquidation via Stability Pool + O(1) Redistribution (NO grace!)
 entry liquidate(vid: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    require(s.load(vault_key(vid, "ow")).is_some(), "novault")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
+
+    let now_idx: u128 = update_fee_index()
+    let price: u64 = read_xel_price()
+    settle_redistribution(vid)
+    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let principal: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+    let debt: u64 = debt_of_shares(shares, now_idx)
+    require(debt > 0 && shares > 0, "nodebt")
+
+    let v_cr: u64 = cr_bps(coll, debt, price)
+    let liq_cr: u64 = s.load(LIQ_CR_KEY).unwrap_or(DEFAULT_LIQ_CR_BPS)
+    let min_cr: u64 = s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS)
+    let rec: bool = is_recovery_mode(price, now_idx)
+    require(v_cr < liq_cr || (rec && v_cr < min_cr), "healthy")
+
+    // Keeper gas incentive carved cleanly before SP / redistribution split
+    let tip_bps: u64 = s.load(KEEPER_TIP_KEY).unwrap_or(DEFAULT_KEEPER_TIP_BPS)
+    let tip: u64 = (((coll as u128) * (tip_bps as u128) / BPS_SCALE) as u64)
+    let net_coll: u64 = coll - tip
+
+    // Close vault state immediately before external transfers
+    s.store(vault_key(vid, "cl"), 0u64)
+    s.store(vault_key(vid, "sh"), 0u64)
+    s.store(vault_key(vid, "pr"), 0u64)
+    s.store(vault_key(vid, "li"), true)
+    remove_index(vid)
+
+    let sp_dep: u64 = s.load(SP_TOTAL_DEP_KEY).unwrap_or(0)
+    let sp_offset: u64 = debt < sp_dep ? debt : sp_dep
+    let coll_to_sp: u64 = sp_offset > 0 ? (((net_coll as u128) * (sp_offset as u128) / (debt as u128)) as u64) : 0
+    let rem_coll: u64 = net_coll - coll_to_sp
+    let rem_debt: u64 = debt - sp_offset
+
+    let sp_shares: u64 = sp_offset == debt ? shares : (((shares as u128) * (sp_offset as u128) / (debt as u128)) as u64)
+    let (sp_int, sp_princ) = split_payment(sp_offset, debt, principal)
+
+    let tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+    let other_shares: u64 = tsh > shares ? tsh - shares : 0
+    let rem_shares: u64 = shares - sp_shares
+    let rem_princ: u64 = principal - sp_princ
+
+    // Apply Stage 1: Stability Pool absorption
+    if sp_offset > 0 {
+        sp_credit_liquidation(sp_offset, coll_to_sp)
+        s.store(TOTAL_SHARES_KEY, tsh >= sp_shares ? tsh - sp_shares : 0)
+        let tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+        s.store(TOTAL_PRINC_KEY, tpr >= sp_princ ? tpr - sp_princ : 0)
+        let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+        require(tc >= coll_to_sp + tip, "accerr")
+        s.store(TOTAL_COLL_KEY, tc - coll_to_sp - tip)
+        if sp_int > 0 {
+            sp_credit_xusd_yield(sp_int)
+        }
+        if sp_princ > 0 {
+            let ok_burn: bool = burn(sp_princ, xusd_hash)
+            require(ok_burn, "burnfail")
+        }
+    } else {
+        let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+        require(tc >= tip, "accerr")
+        s.store(TOTAL_COLL_KEY, tc - tip)
+    }
+
+    // Apply Stage 2: O(1) Redistribution of any remaining debt & collateral
+    if rem_debt > 0 {
+        if other_shares > 0 {
+            let l_coll: u128 = s.load(L_COLL_KEY).unwrap_or(0u128)
+            let l_sh: u128 = s.load(L_SHARES_KEY).unwrap_or(0u128)
+            let l_pr: u128 = s.load(L_PRINC_KEY).unwrap_or(0u128)
+            s.store(L_COLL_KEY, l_coll + ((rem_coll as u128) * FEE_SCALE / (other_shares as u128)))
+            s.store(L_SHARES_KEY, l_sh + ((rem_shares as u128) * FEE_SCALE / (other_shares as u128)))
+            s.store(L_PRINC_KEY, l_pr + ((rem_princ as u128) * FEE_SCALE / (other_shares as u128)))
+        } else {
+            let cur_tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+            s.store(TOTAL_SHARES_KEY, cur_tsh >= rem_shares ? cur_tsh - rem_shares : 0)
+            let cur_tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+            s.store(TOTAL_PRINC_KEY, cur_tpr >= rem_princ ? cur_tpr - rem_princ : 0)
+            s.store(BAD_DEBT_KEY, checked_add(s.load(BAD_DEBT_KEY).unwrap_or(0), rem_debt))
+        }
+    }
+
+    if tip > 0 {
+        let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+        let ok_tip: bool = transfer(caller, tip, xel)
+        require(ok_tip, "txfail")
+    }
+    fire_rpc_event(EV_LIQUIDATED, [vid.to_string(10u32), debt.to_string(10u32), sp_offset.to_string(10u32), rem_debt.to_string(10u32), tip.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 44. Direct liquidation with caller's xUSD (fallback when SP is empty; caps underwater)
+entry liquidate_direct(vid: u64) -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
     require(xusd_opt.is_some(), "noxusd")
     let xusd_hash: Hash = xusd_opt.expect("guarded")
@@ -516,69 +1146,86 @@ entry liquidate(vid: u64) -> u64 {
 
     let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
     require(ow_opt.is_some(), "novault")
-    let owner: Address = ow_opt.expect("guarded")
-    require(owner != caller, "selfliq")
-    let is_liqd: bool = s.load(vault_key(vid, "li")).unwrap_or(false)
-    require(!is_liqd, "liqd")
+    require(ow_opt.expect("guarded") != caller, "selfliq")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
 
-    let now_idx: u64 = update_fee_index()
+    let now_idx: u128 = update_fee_index()
     let price: u64 = read_xel_price()
+    settle_redistribution(vid)
     let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
-    let debt: u64 = accrued_debt(vid, now_idx)
-    require(debt > 0, "nodebt")
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let principal: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+    let debt: u64 = debt_of_shares(shares, now_idx)
+    require(debt > 0 && shares > 0, "nodebt")
 
+    let v_cr: u64 = cr_bps(coll, debt, price)
+    let liq_cr: u64 = s.load(LIQ_CR_KEY).unwrap_or(DEFAULT_LIQ_CR_BPS)
     let min_cr: u64 = s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS)
-    require(cr_bps(coll, debt, price) < min_cr, "healthy")
-    let grace: u64 = s.load(GRACE_TOPOS_KEY).unwrap_or(DEFAULT_GRACE_TOPOS)
-    let last_t: u64 = s.load(vault_key(vid, "lt")).unwrap_or(0)
-    require(get_current_topoheight() >= last_t + grace, "grace")
+    require(v_cr < liq_cr || (is_recovery_mode(price, now_idx) && v_cr < min_cr), "healthy")
 
     let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
     require(dep > 0, "nodep")
-    let repay_amt: u64 = dep < debt ? dep : debt
+    let penalty_bps: u64 = s.load(LIQ_PENALTY_KEY).unwrap_or(DEFAULT_LIQ_PENALTY_BPS)
+    let max_repay_by_coll: u128 = (coll as u128) * BPS_SCALE * (price as u128) / ((BPS_SCALE + (penalty_bps as u128)) * PRICE_DECIMALS)
+    let cap_repay: u64 = max_repay_by_coll < (debt as u128) ? (max_repay_by_coll as u64) : debt
+    let repay_amt: u64 = dep < cap_repay ? dep : cap_repay
+    require(repay_amt > 0, "dust")
     let refund_xusd: u64 = dep - repay_amt
 
-    let penalty_bps: u64 = s.load(LIQ_PENALTY_KEY).unwrap_or(DEFAULT_LIQ_PENALTY_BPS)
-    // EXACT formula (no price/price cancellation!):
-    //   seize_xel = repay_xusd * (10000 + penalty_bps) * PRICE_DECIMALS / (10000 * price)
     let seize_u128: u128 = (repay_amt as u128) * (BPS_SCALE + (penalty_bps as u128)) * PRICE_DECIMALS / (BPS_SCALE * (price as u128))
     let seize: u64 = seize_u128 > (coll as u128) ? coll : (seize_u128 as u64)
     require(seize > 0, "dust")
 
-    let principal: u64 = s.load(vault_key(vid, "db")).unwrap_or(0)
-    let interest_due: u64 = debt >= principal ? debt - principal : 0
-    let new_unpaid_int: u64 = 0
-    let principal_paid: u64 = 0
-    if repay_amt >= interest_due {
-        principal_paid = repay_amt - interest_due
-    } else {
-        new_unpaid_int = interest_due - repay_amt
-    }
-    let new_principal: u64 = principal - principal_paid
-    let new_debt: u64 = checked_add(new_principal, new_unpaid_int)
+    let (interest_paid, principal_paid) = split_payment(repay_amt, debt, principal)
+    let shares_paid: u64 = repay_amt == debt ? shares : (((repay_amt as u128) * (shares as u128) / (debt as u128)) as u64)
+    let new_sh: u64 = shares - shares_paid
+    let new_pr: u64 = principal - principal_paid
     let new_coll: u64 = coll - seize
 
     s.store(vault_key(vid, "cl"), new_coll)
-    s.store(vault_key(vid, "db"), new_principal)
-    s.store(vault_key(vid, "ui"), new_unpaid_int)
-    s.store(vault_key(vid, "di"), now_idx)
-    s.store(vault_key(vid, "lt"), get_current_topoheight())
-
+    s.store(vault_key(vid, "sh"), new_sh)
+    s.store(vault_key(vid, "pr"), new_pr)
     let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
     require(tc >= seize, "accerr")
     s.store(TOTAL_COLL_KEY, tc - seize)
-    let td: u64 = s.load(TOTAL_DEBT_KEY).unwrap_or(0)
-    s.store(TOTAL_DEBT_KEY, td >= principal_paid ? td - principal_paid : 0)
+    let tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+    s.store(TOTAL_SHARES_KEY, tsh >= shares_paid ? tsh - shares_paid : 0)
+    let tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+    s.store(TOTAL_PRINC_KEY, tpr >= principal_paid ? tpr - principal_paid : 0)
 
-    if new_debt == 0 {
+    if new_sh == 0 {
         s.store(vault_key(vid, "li"), true)
         remove_index(vid)
+    } else if new_coll == 0 {
+        // Underwater dust residual -> redistribute cleanly or record bad debt
+        s.store(vault_key(vid, "sh"), 0u64)
+        s.store(vault_key(vid, "pr"), 0u64)
+        s.store(vault_key(vid, "li"), true)
+        remove_index(vid)
+        let rem_d: u64 = debt_of_shares(new_sh, now_idx)
+        let rem_tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+        let other_sh: u64 = rem_tsh > new_sh ? rem_tsh - new_sh : 0
+        if other_sh > 0 {
+            s.store(L_SHARES_KEY, s.load(L_SHARES_KEY).unwrap_or(0u128) + ((new_sh as u128) * FEE_SCALE / (other_sh as u128)))
+            s.store(L_PRINC_KEY, s.load(L_PRINC_KEY).unwrap_or(0u128) + ((new_pr as u128) * FEE_SCALE / (other_sh as u128)))
+        } else {
+            let cur_tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+            s.store(TOTAL_SHARES_KEY, cur_tsh >= new_sh ? cur_tsh - new_sh : 0)
+            let cur_tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+            s.store(TOTAL_PRINC_KEY, cur_tpr >= new_pr ? cur_tpr - new_pr : 0)
+            s.store(BAD_DEBT_KEY, checked_add(s.load(BAD_DEBT_KEY).unwrap_or(0), rem_d))
+        }
     } else {
-        reindex_vault(vid, new_coll, new_debt)
+        reindex_vault(vid, new_coll, new_sh)
     }
 
-    let ok_burn: bool = burn(repay_amt, xusd_hash)
-    require(ok_burn, "burnfail")
+    if interest_paid > 0 {
+        sp_credit_xusd_yield(interest_paid)
+    }
+    if principal_paid > 0 {
+        let ok_burn: bool = burn(principal_paid, xusd_hash)
+        require(ok_burn, "burnfail")
+    }
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
     let ok_seize: bool = transfer(caller, seize, xel)
     require(ok_seize, "txfail")
@@ -586,15 +1233,16 @@ entry liquidate(vid: u64) -> u64 {
         let ok_ref: bool = transfer(caller, refund_xusd, xusd_hash)
         require(ok_ref, "txfail")
     }
-    emit_event(EV_LIQUIDATED, [vid.to_string(10u32), repay_amt.to_string(10u32), seize.to_string(10u32)])
+    fire_rpc_event(EV_LIQUIDATED, [vid.to_string(10u32), repay_amt.to_string(10u32), seize.to_string(10u32)])
     exit_guard()
-    return seize
+    return 0
 }
 
-// 22. Redeem xUSD against lowest-CR vaults via BTreeStore (O(log N) per vault)
+// 45. Redeem xUSD against lowest-CR vaults via BTreeStore with dynamic baseRate
 entry redeem(min_xel_out: u64) -> u64 {
     enter_guard()
     let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
     require(xusd_opt.is_some(), "noxusd")
     let xusd_hash: Hash = xusd_opt.expect("guarded")
@@ -604,78 +1252,121 @@ entry redeem(min_xel_out: u64) -> u64 {
 
     let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
     require(dep > 0, "nodep")
-    let now_idx: u64 = update_fee_index()
+
+    let now_idx: u128 = update_fee_index()
     let price: u64 = read_xel_price()
-    let r_fee_bps: u64 = s.load(REDEEM_FEE_BPS_KEY).unwrap_or(DEFAULT_REDEEM_FEE_BPS)
+    let total_debt_before: u64 = debt_of_shares(s.load(TOTAL_SHARES_KEY).unwrap_or(0), now_idx)
+    require(total_debt_before > 0, "novaults")
+    let min_debt: u64 = s.load(MIN_DEBT_KEY).unwrap_or(DEFAULT_MIN_DEBT)
 
     let bt: BTreeStore = BTreeStore::new(BT_CR_NAMESPACE)
-    let rem_xusd: u64 = dep
+    let rem_xusd: u64 = dep + 0
     let total_xel_gross: u64 = 0
-    let total_burned: u64 = 0
+    let total_redeemed: u64 = 0
+    let total_princ_burned: u64 = 0
+    let total_int_routed: u64 = 0
+    let stop: bool = false
 
     for step: u64 = 0; step < MAX_REDEEM_STEPS; step += 1 {
-        if rem_xusd > 0 {
-            let (cur, first_opt) = bt.seek(b"", BTreeSeekBias::First, true)
+        if rem_xusd > 0 && !stop {
+            let (unused_cur, first_opt) = bt.seek(cr_key(0, 0), BTreeSeekBias::First, true)
             if first_opt.is_some() {
                 let entry_val: Entry = first_opt.expect("guarded")
                 let vid: u64 = entry_val.value as u64
+                settle_redistribution(vid)
                 let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
-                let debt: u64 = accrued_debt(vid, now_idx)
-                if debt > 0 && coll > 0 {
-                    let take: u64 = rem_xusd < debt ? rem_xusd : debt
-                    let gross_xel_u128: u128 = (take as u128) * PRICE_DECIMALS / (price as u128)
-                    let gross_xel: u64 = gross_xel_u128 > (coll as u128) ? coll : (gross_xel_u128 as u64)
-                    if gross_xel > 0 {
-                        let principal: u64 = s.load(vault_key(vid, "db")).unwrap_or(0)
-                        let interest_due: u64 = debt >= principal ? debt - principal : 0
-                        let new_unpaid_int: u64 = 0
-                        let principal_paid: u64 = 0
-                        if take >= interest_due {
-                            principal_paid = take - interest_due
+                let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+                let principal: u64 = s.load(vault_key(vid, "pr")).unwrap_or(0)
+                let debt: u64 = debt_of_shares(shares, now_idx)
+
+                if debt == 0 || coll == 0 {
+                    remove_index(vid)
+                } else {
+                    // Never allow redeeming against an unliquidated underwater vault!
+                    require(cr_bps(coll, debt, price) >= 10000, "liqfirst")
+                    // Detach from rem_xusd/debt via `+ 0` to avoid xelis-vm ternary heap aliasing
+                    let take: u64 = (rem_xusd < debt ? rem_xusd : debt) + 0
+                    if take < debt && (debt - take) < min_debt {
+                        if debt > min_debt {
+                            take = debt - min_debt
                         } else {
-                            new_unpaid_int = interest_due - take
+                            stop = true
                         }
-                        let new_principal: u64 = principal - principal_paid
-                        let new_debt: u64 = checked_add(new_principal, new_unpaid_int)
-                        let new_coll: u64 = coll - gross_xel
-                        s.store(vault_key(vid, "cl"), new_coll)
-                        s.store(vault_key(vid, "db"), new_principal)
-                        s.store(vault_key(vid, "ui"), new_unpaid_int)
-                        s.store(vault_key(vid, "di"), now_idx)
-                        let td: u64 = s.load(TOTAL_DEBT_KEY).unwrap_or(0)
-                        s.store(TOTAL_DEBT_KEY, td >= principal_paid ? td - principal_paid : 0)
-                        let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
-                        require(tc >= gross_xel, "accerr")
-                        s.store(TOTAL_COLL_KEY, tc - gross_xel)
-
-                        let del_ok: bool = cur.delete()
-                        if !del_ok { }
-                        s.delete(vault_key(vid, "bk"))
-                        if new_debt > 0 && new_coll > 0 {
-                            reindex_vault(vid, new_coll, new_debt)
+                    }
+                    if !stop && take > 0 {
+                        let gross_xel_u128: u128 = (take as u128) * PRICE_DECIMALS / (price as u128)
+                        let gross_xel: u64 = (gross_xel_u128 > (coll as u128) ? coll : (gross_xel_u128 as u64)) + 0
+                        if gross_xel_u128 > (coll as u128) {
+                            take = ((coll as u128) * (price as u128) / PRICE_DECIMALS) as u64
                         }
+                        if gross_xel > 0 && take > 0 {
+                            let (interest_paid, principal_paid) = split_payment(take, debt, principal)
+                            let shares_paid: u64 = (take == debt ? shares : (((take as u128) * (shares as u128) / (debt as u128)) as u64)) + 0
+                            if take < debt && shares_paid == shares { shares_paid = shares - 1 }
+                            let new_sh: u64 = shares - shares_paid
+                            let new_pr: u64 = principal - principal_paid
+                            let new_coll: u64 = coll - gross_xel
 
-                        rem_xusd = rem_xusd - take
-                        total_burned = checked_add(total_burned, take)
-                        total_xel_gross = checked_add(total_xel_gross, gross_xel)
+                            s.store(vault_key(vid, "cl"), new_coll)
+                            s.store(vault_key(vid, "sh"), new_sh)
+                            s.store(vault_key(vid, "pr"), new_pr)
+                            let tsh: u64 = s.load(TOTAL_SHARES_KEY).unwrap_or(0)
+                            s.store(TOTAL_SHARES_KEY, tsh >= shares_paid ? tsh - shares_paid : 0)
+                            let tpr: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+                            s.store(TOTAL_PRINC_KEY, tpr >= principal_paid ? tpr - principal_paid : 0)
+                            let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+                            require(tc >= gross_xel, "accerr")
+                            s.store(TOTAL_COLL_KEY, tc - gross_xel)
+
+                            if new_sh == 0 || new_coll == 0 {
+                                remove_index(vid)
+                            } else {
+                                reindex_vault(vid, new_coll, new_sh)
+                            }
+
+                            total_redeemed = checked_add(total_redeemed, take)
+                            total_princ_burned = checked_add(total_princ_burned, principal_paid)
+                            total_int_routed = checked_add(total_int_routed, interest_paid)
+                            total_xel_gross = checked_add(total_xel_gross, gross_xel)
+                            rem_xusd = rem_xusd - take
+                        } else {
+                            stop = true
+                        }
                     }
                 }
+            } else {
+                stop = true
             }
         }
     }
 
-    require(total_burned > 0, "novaults")
-    let fee_xel: u64 = ((total_xel_gross as u128) * (r_fee_bps as u128) / BPS_SCALE) as u64
+    require(total_redeemed > 0, "novaults")
+    let decayed_br: u64 = current_base_rate_bps()
+    let min_rf: u64 = s.load(MIN_REDEEM_FEE_KEY).unwrap_or(DEFAULT_MIN_REDEEM_FEE_BPS)
+    let eff_fee_bps: u64 = checked_add(min_rf, decayed_br)
+    if eff_fee_bps > MAX_REDEEM_FEE_BPS { eff_fee_bps = MAX_REDEEM_FEE_BPS }
+
+    // Bump baseRate proportionally to redeemed fraction of total debt
+    let br_inc: u64 = ((total_redeemed as u128) * 5000u128 / (total_debt_before as u128)) as u64
+    let next_br: u64 = checked_add(decayed_br, br_inc)
+    if next_br > MAX_REDEEM_FEE_BPS { next_br = MAX_REDEEM_FEE_BPS }
+    s.store(BASE_RATE_BPS_KEY, next_br)
+    s.store(BASE_RATE_TOPO_KEY, get_current_topoheight())
+
+    let fee_xel: u64 = ((total_xel_gross as u128) * (eff_fee_bps as u128) / BPS_SCALE) as u64
     let net_xel: u64 = total_xel_gross - fee_xel
     require(net_xel >= min_xel_out, "slip")
-
     if fee_xel > 0 {
-        let fx: u64 = s.load(FEES_XEL_KEY).unwrap_or(0)
-        s.store(FEES_XEL_KEY, checked_add(fx, fee_xel))
+        s.store(FEES_XEL_KEY, checked_add(s.load(FEES_XEL_KEY).unwrap_or(0), fee_xel))
     }
 
-    let ok_burn: bool = burn(total_burned, xusd_hash)
-    require(ok_burn, "burnfail")
+    if total_int_routed > 0 {
+        sp_credit_xusd_yield(total_int_routed)
+    }
+    if total_princ_burned > 0 {
+        let ok_burn: bool = burn(total_princ_burned, xusd_hash)
+        require(ok_burn, "burnfail")
+    }
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
     let ok_tx: bool = transfer(caller, net_xel, xel)
     require(ok_tx, "txfail")
@@ -683,129 +1374,322 @@ entry redeem(min_xel_out: u64) -> u64 {
         let ok_ref: bool = transfer(caller, rem_xusd, xusd_hash)
         require(ok_ref, "txfail")
     }
-    emit_event(EV_REDEEMED, [total_burned.to_string(10u32), net_xel.to_string(10u32)])
+    fire_rpc_event(EV_REDEEMED, [total_redeemed.to_string(10u32), net_xel.to_string(10u32), eff_fee_bps.to_string(10u32)])
     exit_guard()
-    return net_xel
-}
-
-// 23. Pause new vault openings & borrows only (repay/withdraw/redeem stay open)
-entry set_paused(paused: bool) -> u64 {
-    only_admin()
-    Storage::new().store(PAUSED_KEY, paused)
-    emit_event(EV_PAUSED, [paused ? "true" : "false"])
     return 0
 }
 
-// 24. Set risk parameters (bounded)
-entry set_params(min_cr_bps: u64, liq_penalty_bps: u64, stability_bps: u64, redeem_fee_bps: u64, grace_topos: u64) -> u64 {
-    only_admin()
-    require(min_cr_bps >= 11000 && min_cr_bps <= 50000, "badcr")
+// 46. Global Settlement: redeem xUSD pro-rata for XEL after emergency shutdown
+entry claim_shutdown_xusd() -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false), "notshutdown")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
+    require(dep > 0, "nodep")
+    let sh_price: u64 = s.load(SHUTDOWN_PRICE_KEY).unwrap_or(0)
+    require(sh_price > 0, "noprice")
+
+    let total_coll: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+    let sh_supply: u64 = s.load(SHUTDOWN_SUPPLY_KEY).unwrap_or(0)
+    require(sh_supply > 0 && total_coll > 0, "empty")
+
+    let par_xel: u128 = (dep as u128) * PRICE_DECIMALS / (sh_price as u128)
+    let prorata_xel: u128 = mul_div_u128(dep as u128, total_coll as u128, sh_supply as u128)
+    let payout: u64 = par_xel < prorata_xel ? (par_xel as u64) : (prorata_xel as u64)
+    require(payout > 0, "dust")
+
+    s.store(TOTAL_COLL_KEY, total_coll - payout)
+    s.store(SHUTDOWN_SUPPLY_KEY, sh_supply >= dep ? sh_supply - dep : 0)
+
+    let ok_burn: bool = burn(dep, xusd_hash)
+    require(ok_burn, "burnfail")
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let ok_tx: bool = transfer(caller, payout, xel)
+    require(ok_tx, "txfail")
+    fire_rpc_event(EV_SHUTDOWN_CLAIM, ["xusd", caller.to_string(), dep.to_string(10u32), payout.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 47. Global Settlement: vault owner claims excess collateral above locked debt
+entry claim_shutdown_collateral(vid: u64) -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false), "notshutdown")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
+    require(ow_opt.is_some() && ow_opt.expect("guarded") == caller, "notowner")
+    require(s.load(vault_key(vid, "li")).unwrap_or(false) == false, "liqd")
+
+    let sh_price: u64 = s.load(SHUTDOWN_PRICE_KEY).unwrap_or(0)
+    require(sh_price > 0, "noprice")
+    let now_idx: u128 = s.load(FEE_INDEX_KEY).unwrap_or(FEE_SCALE)
+    settle_redistribution(vid)
+    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
+    let shares: u64 = s.load(vault_key(vid, "sh")).unwrap_or(0)
+    let debt: u64 = debt_of_shares(shares, now_idx)
+    let coll_for_debt: u64 = debt > 0 ? (ceil_div_u128((debt as u128) * PRICE_DECIMALS, sh_price as u128) as u64) : 0
+    require(coll > coll_for_debt, "noexcess")
+    let excess: u64 = coll - coll_for_debt
+
+    s.store(vault_key(vid, "cl"), 0u64)
+    s.store(vault_key(vid, "sh"), 0u64)
+    s.store(vault_key(vid, "pr"), 0u64)
+    s.store(vault_key(vid, "li"), true)
+    remove_index(vid)
+    let tc: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
+    require(tc >= excess, "accerr")
+    s.store(TOTAL_COLL_KEY, tc - excess)
+
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let ok_tx: bool = transfer(caller, excess, xel)
+    require(ok_tx, "txfail")
+    fire_rpc_event(EV_SHUTDOWN_CLAIM, ["coll", caller.to_string(), vid.to_string(10u32), excess.to_string(10u32)])
+    exit_guard()
+    return 0
+}
+
+// 48. Permissionless flush of accrued XEL & xUSD protocol fees to FeeRouter
+entry flush_fees() -> u64 {
+    let s: Storage = Storage::new()
+    let router_opt: optional<Hash> = s.load(FEE_ROUTER_KEY)
+    require(router_opt.is_some(), "norouter")
+    let router: Hash = router_opt.expect("guarded")
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+
+    let fx: u64 = s.load(FEES_XEL_KEY).unwrap_or(0)
+    let sent_xel: u64 = 0
+    if fx > 0 {
+        let xel_bal: u64 = get_balance_for_asset(xel).unwrap_or(0)
+        let xel_res: u64 = checked_add(s.load(TOTAL_COLL_KEY).unwrap_or(0), s.load(SP_XEL_REWARDS_KEY).unwrap_or(0))
+        let avail_x: u64 = xel_bal > xel_res ? xel_bal - xel_res : 0
+        sent_xel = fx < avail_x ? fx : avail_x
+        if sent_xel > 0 {
+            s.store(FEES_XEL_KEY, fx - sent_xel)
+            let ok_x: bool = transfer_contract(router, sent_xel, xel)
+            require(ok_x, "txfail")
+        }
+    }
+
+    let fu: u64 = s.load(FEES_XUSD_KEY).unwrap_or(0)
+    let sent_xusd: u64 = 0
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if fu > 0 && xusd_opt.is_some() {
+        let xusd: Hash = xusd_opt.expect("guarded")
+        let u_bal: u64 = get_balance_for_asset(xusd).unwrap_or(0)
+        let u_res: u64 = checked_add(s.load(SP_TOTAL_DEP_KEY).unwrap_or(0), s.load(SP_XUSD_REWARDS_KEY).unwrap_or(0))
+        let avail_u: u64 = u_bal > u_res ? u_bal - u_res : 0
+        sent_xusd = fu < avail_u ? fu : avail_u
+        if sent_xusd > 0 {
+            s.store(FEES_XUSD_KEY, fu - sent_xusd)
+            let ok_u: bool = transfer_contract(router, sent_xusd, xusd)
+            require(ok_u, "txfail")
+        }
+    }
+
+    require(sent_xel > 0 || sent_xusd > 0, "nofees")
+    fire_rpc_event(EV_FEES_FLUSHED, [router.to_hex(), sent_xel.to_string(10u32), sent_xusd.to_string(10u32)])
+    return 0
+}
+
+// 49. Governance: update core CDP parameters (ACT_SIX_U64)
+pub fn gov_set_params(min_cr_bps: u64, liq_cr_bps: u64, liq_penalty_bps: u64, stability_bps: u64, min_redeem_fee_bps: u64, sp_yield_split_bps: u64) -> u64 {
+    only_gov()
+    require(min_cr_bps >= 12000 && min_cr_bps <= 50000, "badcr")
+    require(liq_cr_bps >= 11000 && liq_cr_bps + 1000 <= min_cr_bps, "badlcr")
     require(liq_penalty_bps <= 2000, "badpen")
     require(stability_bps <= 2000, "badfee")
-    require(redeem_fee_bps <= 500, "badfee")
+    require(min_redeem_fee_bps <= MAX_REDEEM_FEE_BPS, "badfee")
+    require(sp_yield_split_bps <= 10000, "badsplit")
+    let unused_idx: u128 = update_fee_index()
+    if unused_idx == 0u128 { }
     let s: Storage = Storage::new()
     s.store(MIN_CR_KEY, min_cr_bps)
+    s.store(LIQ_CR_KEY, liq_cr_bps)
     s.store(LIQ_PENALTY_KEY, liq_penalty_bps)
     s.store(STABILITY_BPS_KEY, stability_bps)
-    s.store(REDEEM_FEE_BPS_KEY, redeem_fee_bps)
-    s.store(GRACE_TOPOS_KEY, grace_topos)
+    s.store(MIN_REDEEM_FEE_KEY, min_redeem_fee_bps)
+    s.store(SP_YIELD_SPLIT_KEY, sp_yield_split_bps)
     return 0
 }
 
-// 25. Claim accumulated redemption fees (double-capped: accrued & surplus above collateral)
-entry claim_fees(amount: u64) -> u64 {
-    only_admin()
+// 50. Governance: update debt ceiling, min debt, recovery CR, keeper tip (ACT_FOUR_U64)
+pub fn gov_set_risk_caps(debt_ceiling: u64, min_debt: u64, recovery_cr_bps: u64, keeper_tip_bps: u64) -> u64 {
+    only_gov()
     let s: Storage = Storage::new()
-    require(amount > 0, "badamt")
-    let fees_xel: u64 = s.load(FEES_XEL_KEY).unwrap_or(0)
-    require(amount <= fees_xel, "badamt")
-    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
-    let balance: u64 = get_balance_for_asset(xel).unwrap_or(0)
-    let total_coll: u64 = s.load(TOTAL_COLL_KEY).unwrap_or(0)
-    let available: u64 = balance > total_coll ? balance - total_coll : 0
-    require(amount <= available, "notavail")
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    s.store(FEES_XEL_KEY, fees_xel - amount)
-    let ok: bool = transfer(caller, amount, xel)
-    require(ok, "txfail")
+    let min_cr: u64 = s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS)
+    require(debt_ceiling <= XUSD_MAX_SUPPLY, "badceil")
+    require(min_debt >= 100000000 && min_debt <= 100000000000, "badmd")
+    require(recovery_cr_bps >= min_cr && recovery_cr_bps <= 60000, "badrcr")
+    require(keeper_tip_bps <= 200, "badtip")
+    s.store(DEBT_CEILING_KEY, debt_ceiling)
+    s.store(MIN_DEBT_KEY, min_debt)
+    s.store(RECOVERY_CR_KEY, recovery_cr_bps)
+    s.store(KEEPER_TIP_KEY, keeper_tip_bps)
     return 0
 }
 
-// 26. Two-step admin transfer
-entry propose_admin(nominee: Address) -> u64 {
-    only_admin()
-    Storage::new().store(NOMINEE_KEY, nominee)
+// 51. Governance/Guardian: pause or unpause new opens/borrows/SP deposits (ACT_BOOL)
+pub fn gov_set_paused(paused: bool) -> u64 {
+    only_gov()
+    Storage::new().store(PAUSED_KEY, paused)
+    fire_rpc_event(EV_PAUSED, [paused ? "true" : "false"])
     return 0
 }
 
-// 27. Accept admin role
-entry accept_admin() -> u64 {
+// 52. Governance: update StakedOracle contract hash & feed ID (ACT_HASH_U64)
+pub fn gov_set_oracle(oracle: Hash, feed_id: u64) -> u64 {
+    only_gov()
+    require(oracle != Hash::zero(), "badoracle")
     let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    let nom_opt: optional<Address> = s.load(NOMINEE_KEY)
-    require(nom_opt.is_some(), "nonom")
-    require(caller == nom_opt.expect("guarded"), "notauth")
-    s.store(ADMIN_KEY, caller)
-    s.delete(NOMINEE_KEY)
+    s.store(ORACLE_KEY, oracle)
+    s.store(ORACLE_FEED_KEY, feed_id)
     return 0
 }
 
-// 28. Read vault record
-pub fn get_vault(vid: u64) -> (string, u64, u64, u64, u64, bool) {
+// 53. Governance: update FeeRouter contract hash (ACT_HASH)
+pub fn gov_set_fee_router(router: Hash) -> u64 {
+    only_gov()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    return 0
+}
+
+// 54. Governance super-quorum: trigger irreversible Global Settlement (ACT_ONE_U64)
+pub fn gov_trigger_shutdown(fallback_price: u64) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
+    let unused_idx: u128 = update_fee_index()
+    if unused_idx == 0u128 { }
+
+    let locked_price: u64 = fallback_price
+    let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
+    if orc_opt.is_some() {
+        let ro_opt: optional<ReadOnlyStorage> = ReadOnlyStorage::new(orc_opt.expect("guarded"))
+        if ro_opt.is_some() {
+            let ro: ReadOnlyStorage = ro_opt.expect("guarded")
+            let feed: u64 = s.load(ORACLE_FEED_KEY).unwrap_or(0)
+            let pfx: string = "f:" + feed.to_string(10u32) + ":"
+            let cb: bool = ro.load(pfx + "cb").unwrap_or(true)
+            let px: u64 = ro.load(pfx + "px").unwrap_or(0)
+            let tp: u64 = ro.load(pfx + "tp").unwrap_or(0)
+            let ms: u64 = ro.load(pfx + "ms").unwrap_or(360)
+            if !cb && px > 0 && get_current_topoheight() <= tp + ms {
+                locked_price = px
+            }
+        }
+    }
+    require(locked_price > 0, "noprice")
+
+    let sh_supply: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if xusd_opt.is_some() {
+        let a_opt: optional<Asset> = Asset::get_by_hash(xusd_opt.expect("guarded"))
+        if a_opt.is_some() {
+            let live_sup: u64 = a_opt.expect("guarded").get_supply()
+            if live_sup > sh_supply { sh_supply = live_sup }
+        }
+    }
+
+    s.store(SHUTDOWN_KEY, true)
+    s.store(PAUSED_KEY, true)
+    s.store(SHUTDOWN_PRICE_KEY, locked_price)
+    s.store(SHUTDOWN_SUPPLY_KEY, sh_supply)
+    fire_rpc_event(EV_SHUTDOWN, [locked_price.to_string(10u32), sh_supply.to_string(10u32)])
+    return 0
+}
+
+// 55. Read vault record (includes pending redistribution & accrued debt)
+pub fn get_vault(vid: u64) -> (string, u64, u64, u64, bool) {
     let s: Storage = Storage::new()
     let ow_opt: optional<Address> = s.load(vault_key(vid, "ow"))
-    let ow: string = ow_opt.is_some() ? ow_opt.expect("guarded").to_string() : ""
-    let now_idx: u64 = s.load(FEE_INDEX_KEY).unwrap_or(1000000000000u64)
-    return (
-        ow,
-        s.load(vault_key(vid, "cl")).unwrap_or(0),
-        s.load(vault_key(vid, "db")).unwrap_or(0),
-        accrued_debt(vid, now_idx),
-        s.load(vault_key(vid, "lt")).unwrap_or(0),
-        s.load(vault_key(vid, "li")).unwrap_or(false)
-    )
+    let ow_str: string = ow_opt.is_some() ? ow_opt.expect("guarded").to_string() : ""
+    let (coll, sh, pr) = preview_vault(vid)
+    let idx: u128 = s.load(FEE_INDEX_KEY).unwrap_or(FEE_SCALE)
+    let cur_topo: u64 = get_current_topoheight()
+    let last_topo: u64 = s.load(FEE_LAST_TOPO_KEY).unwrap_or(cur_topo)
+    if cur_topo > last_topo {
+        let rate_bps: u128 = s.load(STABILITY_BPS_KEY).unwrap_or(DEFAULT_STABILITY_FEE_BPS) as u128
+        idx = idx + (idx * rate_bps * ((cur_topo - last_topo) as u128) / (BPS_SCALE * TOPOS_PER_YEAR))
+    }
+    return (ow_str, coll, debt_of_shares(sh, idx), pr, s.load(vault_key(vid, "li")).unwrap_or(false))
 }
 
-// 29. Read vault collateral ratio (bps)
+// 56. Read Stability Pool position (compounded deposit, pending XEL, pending xUSD)
+pub fn get_sp_position(who: Address) -> (u64, u64, u64) {
+    return (sp_compounded_deposit(who), sp_calc_gains(who, "x"), sp_calc_gains(who, "u"))
+}
+
+// 57. Read vault collateral ratio in bps at current oracle price
 pub fn get_health_bps(vid: u64) -> u64 {
     let s: Storage = Storage::new()
-    let coll: u64 = s.load(vault_key(vid, "cl")).unwrap_or(0)
-    let now_idx: u64 = s.load(FEE_INDEX_KEY).unwrap_or(1000000000000u64)
-    let debt: u64 = accrued_debt(vid, now_idx)
-    if debt == 0 { return 18446744073709551615u64 }
     let price: u64 = read_xel_price()
-    return cr_bps(coll, debt, price)
+    let (coll, sh, unused_pr) = preview_vault(vid)
+    if unused_pr == 0 { }
+    let idx: u128 = s.load(FEE_INDEX_KEY).unwrap_or(FEE_SCALE)
+    let cur_topo: u64 = get_current_topoheight()
+    let last_topo: u64 = s.load(FEE_LAST_TOPO_KEY).unwrap_or(cur_topo)
+    if cur_topo > last_topo {
+        let rate_bps: u128 = s.load(STABILITY_BPS_KEY).unwrap_or(DEFAULT_STABILITY_FEE_BPS) as u128
+        idx = idx + (idx * rate_bps * ((cur_topo - last_topo) as u128) / (BPS_SCALE * TOPOS_PER_YEAR))
+    }
+    return cr_bps(coll, debt_of_shares(sh, idx), price)
 }
 
-// 30. Read protocol totals
-pub fn get_stats() -> (u64, u64, u64, u64, bool) {
+// 58. Read protocol-wide statistics
+pub fn get_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, bool) {
     let s: Storage = Storage::new()
+    let idx: u128 = s.load(FEE_INDEX_KEY).unwrap_or(FEE_SCALE)
+    let cur_topo: u64 = get_current_topoheight()
+    let last_topo: u64 = s.load(FEE_LAST_TOPO_KEY).unwrap_or(cur_topo)
+    if cur_topo > last_topo {
+        let rate_bps: u128 = s.load(STABILITY_BPS_KEY).unwrap_or(DEFAULT_STABILITY_FEE_BPS) as u128
+        idx = idx + (idx * rate_bps * ((cur_topo - last_topo) as u128) / (BPS_SCALE * TOPOS_PER_YEAR))
+    }
     return (
         s.load(VAULT_COUNT_KEY).unwrap_or(0),
         s.load(TOTAL_COLL_KEY).unwrap_or(0),
-        s.load(TOTAL_DEBT_KEY).unwrap_or(0),
-        s.load(FEE_INDEX_KEY).unwrap_or(1000000000000u64),
-        s.load(PAUSED_KEY).unwrap_or(false)
+        debt_of_shares(s.load(TOTAL_SHARES_KEY).unwrap_or(0), idx),
+        s.load(TOTAL_PRINC_KEY).unwrap_or(0),
+        s.load(SP_TOTAL_DEP_KEY).unwrap_or(0),
+        s.load(BAD_DEBT_KEY).unwrap_or(0),
+        s.load(FEES_XEL_KEY).unwrap_or(0),
+        s.load(FEES_XUSD_KEY).unwrap_or(0),
+        current_base_rate_bps(),
+        s.load(SHUTDOWN_KEY).unwrap_or(false)
     )
 }
 
-// 31. Read config
-pub fn get_config() -> (u64, u64, u64, u64, u64) {
+// 59. Read risk configuration
+pub fn get_config() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, bool, bool) {
     let s: Storage = Storage::new()
     return (
         s.load(MIN_CR_KEY).unwrap_or(DEFAULT_MIN_CR_BPS),
+        s.load(LIQ_CR_KEY).unwrap_or(DEFAULT_LIQ_CR_BPS),
+        s.load(RECOVERY_CR_KEY).unwrap_or(DEFAULT_RECOVERY_CR_BPS),
         s.load(LIQ_PENALTY_KEY).unwrap_or(DEFAULT_LIQ_PENALTY_BPS),
+        s.load(KEEPER_TIP_KEY).unwrap_or(DEFAULT_KEEPER_TIP_BPS),
         s.load(STABILITY_BPS_KEY).unwrap_or(DEFAULT_STABILITY_FEE_BPS),
-        s.load(REDEEM_FEE_BPS_KEY).unwrap_or(DEFAULT_REDEEM_FEE_BPS),
-        s.load(GRACE_TOPOS_KEY).unwrap_or(DEFAULT_GRACE_TOPOS)
+        s.load(SP_YIELD_SPLIT_KEY).unwrap_or(DEFAULT_SP_YIELD_SPLIT_BPS),
+        s.load(MIN_REDEEM_FEE_KEY).unwrap_or(DEFAULT_MIN_REDEEM_FEE_BPS),
+        s.load(MIN_DEBT_KEY).unwrap_or(DEFAULT_MIN_DEBT),
+        s.load(DEBT_CEILING_KEY).unwrap_or(DEFAULT_DEBT_CEILING),
+        s.load(PAUSED_KEY).unwrap_or(false),
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
     )
 }
 
-// 32. Version
+// 60. Version
 pub fn get_version() -> string {
     return VERSION
 }

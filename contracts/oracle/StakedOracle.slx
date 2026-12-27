@@ -1,25 +1,35 @@
 // ============================================================================
-// StakedOracle v2 — XelisVault Protocol
+// StakedOracle v3.0.0 — XelisVault Protocol
 // ============================================================================
-// Self-contained, bounded-committee, stake-weighted median price oracle for
-// XELIS v1.25.0. Designed to be read directly via ReadOnlyStorage (ZERO
-// cross-calls, ZERO chunk-ID drift, ZERO wallet "txperm" prompts).
+// Self-contained, bounded-committee, stake-weighted median + rolling 3-cycle
+// TWAP price oracle for XELIS (ContractVersion::V1). Consumers read directly
+// via ReadOnlyStorage (ZERO cross-calls, ZERO wallet "txperm" prompts).
 //
-// SECURITY FIXES OVER LEGACY StakedOracle:
-//   * NO force_update_price admin backdoor (an admin can only pause a feed
-//     or unpause/reset its circuit breaker after review — never forge prices).
-//   * NO AirdropTracker cross-calls inside financial paths (emits events).
-//   * NO execute_emergency_withdraw rug switch.
-//   * NO O(N^2) unbounded provider loops (hard cap MAX_PROVIDERS = 32,
-//     static loop bounds throughout).
-//   * NO Sybil-bypassable 8% split curve: pure stake-weighted median where
-//     splitting stake across N wallets gives IDENTICAL weight.
-//   * Mandatory unbonding delay (request_unstake -> withdraw_unstake) so a
-//     malicious provider cannot withdraw right before being slashed.
-//   * Checked transfers everywhere (zero `let _ =`).
+// SECURITY FIXES OVER v2.0.0:
+//   * ALL `entry` functions strictly return 0 (XELIS XVM rollback rule) and
+//     emit fire_rpc_event payloads for off-chain WS indexers.
+//   * SYBIL x32 SLOT DUPLICATION FIXED: permanent slot tracking (`pr:`, `psl:`)
+//     ensures an address can occupy AT MOST ONE committee slot; re-registering
+//     reuses the existing slot and tops up stake instead of pushing duplicates
+//     or overwriting stake/pending unbond balances.
+//   * COLD/HOT KEY SEPARATION: cold/multisig owner holds stake & claims
+//     rewards; a rotatable hot `feeder` wallet signs frequent submit_price TXs.
+//   * CLOSED-CYCLE AGGREGATION: aggregation requires `cycle < current_cycle`
+//     (no front-running an open cycle), with optional ScheduledExecution
+//     auto-aggregation at `(cycle + 1) * cyc_len`!
+//   * NO UNSTAKE-ESCAPE FROM SLASHING: slashing pass scans all submitted
+//     providers for the cycle across both active and pending-unbond stake.
+//   * HONEST PROVIDER REWARDS: FeeRouter XEL inflows fund `reward_per_cycle`,
+//     split equally among in-band providers (<= max_dev_bps) every cycle.
+//   * CIRCUIT BREAKER RECOVERY: Governance can reset a tripped CB with a new
+//     bounded anchor or one-time bypass — eliminates permanent >50% deadlock.
+//   * BOUNDED `unbond_topos` ([720, 518400]) & `cycle_topos` ([5, 120]).
+//   * GOVERNANCE AUTH: once locked, all `pub fn gov_*` strictly require
+//     `get_contract_caller() == GOV_KEY` (no single EOA admin).
 //
 // READONLY STORAGE CONTRACT (consumers use ReadOnlyStorage::new(oracle)):
-//   "f:<feed_id>:px" -> u64   (latest median price, 1e8 decimals)
+//   "f:<feed_id>:px" -> u64   (latest spot stake-weighted median, 1e8 decimals)
+//   "f:<feed_id>:tw" -> u64   (rolling 3-cycle TWAP, 1e8 decimals)
 //   "f:<feed_id>:tp" -> u64   (topoheight of latest valid aggregation)
 //   "f:<feed_id>:cb" -> bool  (true if circuit breaker tripped / paused)
 //   "f:<feed_id>:ms" -> u64   (max staleness in topoheights)
@@ -27,61 +37,83 @@
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
 // ----------------------------------------------------------------------------
-//    0   constructor         1   only_admin          2   checked_add
-//    3   feed_key            4   sub_key             5   sub_flag_key
-//    6   prov_idx_key        7   register_provider   8   add_stake
-//    9   request_unstake     10  withdraw_unstake    11  add_feed
-//    12  set_feed_paused     13  reset_feed_cb       14  submit_price
-//    15  aggregate_feed      16  claim_fees          17  set_params
-//    18  propose_admin       19  accept_admin        20  set_stake_asset
-//    21  get_price           22  get_feed_info       23  get_provider_info
-//    24  get_config          25  get_version
+//    0   constructor               1   only_gov                  2   only_bootstrap
+//    3   checked_add               4   feed_key                  5   sub_key
+//    6   sub_flag_key              7   sched_flag_key            8   prov_idx_key
+//    9   free_xel_balance          10  update_twap               11  do_add_feed
+//    12  do_aggregate              13  register_provider         14  add_stake
+//    15  set_feeder                16  request_unstake           17  withdraw_unstake
+//    18  remove_inactive_provider  19  scheduled_aggregate       20  submit_price
+//    21  aggregate_feed            22  claim_rewards             23  fund_rewards
+//    24  flush_fees                25  set_governance            26  lock_governance
+//    27  add_feed                  28  set_stake_asset           29  set_fee_router
+//    30  gov_set_params            31  gov_set_cycle_and_reward  32  gov_add_feed
+//    33  gov_set_feed_paused       34  gov_reset_cb_with_anchor  35  gov_set_fee_router
+//    36  gov_set_stake_asset       37  get_price                 38  get_twap
+//    39  get_feed_info             40  get_provider_info         41  get_config
+//    42  get_version
 // ============================================================================
 
-const VERSION: string = "StakedOracle v2.0.0"
+const VERSION: string = "StakedOracle v3.0.0"
 
 const MAX_PROVIDERS: u64 = 32
 const MAX_FEEDS: u64 = 32
-const PRICE_DECIMALS: u64 = 100000000
+const MIN_UNBOND_TOPOS: u64 = 720
+const MAX_UNBOND_TOPOS: u64 = 518400
+const MIN_CYCLE_TOPOS: u64 = 5
+const MAX_CYCLE_TOPOS: u64 = 120
+const SCHEDULED_AGG_MAX_GAS: u64 = 5000000
 
 const DEFAULT_MIN_STAKE: u64 = 10000000000
 const DEFAULT_UNBOND_TOPOS: u64 = 241920
 const DEFAULT_MIN_PROVIDERS: u64 = 3
-const DEFAULT_CYCLE_TOPOS: u64 = 5
+const DEFAULT_CYCLE_TOPOS: u64 = 24
 const DEFAULT_MAX_DEV_BPS: u64 = 500
 const DEFAULT_CB_BPS: u64 = 2000
-const DEFAULT_MAX_STALE_TOPOS: u64 = 100
+const DEFAULT_MAX_STALE_TOPOS: u64 = 360
 const DEFAULT_SLASH_BPS: u64 = 500
 const MAX_SLASH_BPS: u64 = 5000
+const DEFAULT_REWARD_PER_CYCLE: u64 = 10000000
 
 // Storage keys
 const ADMIN_KEY: string = "adm"
-const NOMINEE_KEY: string = "nom"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
+const FEE_ROUTER_KEY: string = "frt"
 const STAKE_ASSET_KEY: string = "ast"
+const XEL_ASSET_KEY: string = "xa"
 const MIN_STAKE_KEY: string = "mst"
 const UNBOND_TOPOS_KEY: string = "ubt"
 const MIN_PROVIDERS_KEY: string = "mpr"
 const CYCLE_TOPOS_KEY: string = "cyc"
 const MAX_DEV_BPS_KEY: string = "mdv"
 const CB_BPS_KEY: string = "cbb"
-const MAX_STALE_KEY: string = "msl"
 const SLASH_BPS_KEY: string = "slb"
+const REWARD_PER_CYCLE_KEY: string = "rpc"
+const AUTO_SCHEDULE_KEY: string = "asc"
 const PROVIDER_COUNT_KEY: string = "pc"
 const FEED_COUNT_KEY: string = "fc"
 const TOTAL_STAKED_KEY: string = "tst"
 const FEES_OWED_KEY: string = "fo"
+const UNCLAIMED_REWARDS_KEY: string = "urw"
 
 // Prefixes
+const PROV_REG_PREFIX: string = "pr:"
+const PROV_SLOT_PREFIX: string = "psl:"
 const PROV_STAKE_PREFIX: string = "ps:"
 const PROV_ACTIVE_PREFIX: string = "pa:"
 const PROV_PENDING_PREFIX: string = "pp:"
 const PROV_UNLOCK_PREFIX: string = "pu:"
+const PROV_FEEDER_PREFIX: string = "pf:"
+const FEEDER_OWNER_PREFIX: string = "pfo:"
+const PROV_REWARD_PREFIX: string = "prw:"
 const PROV_IDX_PREFIX: string = "pi:"
 const FEED_PREFIX: string = "f:"
 const SUB_PREFIX: string = "sub:"
 const SUB_FLAG_PREFIX: string = "sf:"
+const SCHED_FLAG_PREFIX: string = "sc:"
 
-// Events
+// RPC Events
 const EV_PROVIDER_REGISTERED: u64 = 1
 const EV_STAKE_ADDED: u64 = 2
 const EV_UNSTAKE_REQUESTED: u64 = 3
@@ -92,32 +124,59 @@ const EV_PRICE_AGGREGATED: u64 = 7
 const EV_CB_TRIPPED: u64 = 8
 const EV_CB_RESET: u64 = 9
 const EV_SLASHED: u64 = 10
-const EV_FEES_CLAIMED: u64 = 11
+const EV_FEES_FLUSHED: u64 = 11
+const EV_REWARDS_CLAIMED: u64 = 12
+const EV_FEEDER_UPDATED: u64 = 13
+const EV_REWARDS_FUNDED: u64 = 14
+const EV_GOV_SET: u64 = 15
+const EV_GOV_LOCKED: u64 = 16
+const EV_PROVIDER_REMOVED: u64 = 17
 
 // 0. Constructor
 hook constructor() -> u64 {
     let s: Storage = Storage::new()
-    let deployer: Address = Transaction::current().unwrap().source()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    let xel: Hash = get_xelis_asset()
     s.store(ADMIN_KEY, deployer)
-    s.store(STAKE_ASSET_KEY, get_xelis_asset())
+    s.store(GOV_LOCKED_KEY, false)
+    s.store(XEL_ASSET_KEY, xel)
+    s.store(STAKE_ASSET_KEY, xel)
     s.store(MIN_STAKE_KEY, DEFAULT_MIN_STAKE)
     s.store(UNBOND_TOPOS_KEY, DEFAULT_UNBOND_TOPOS)
     s.store(MIN_PROVIDERS_KEY, DEFAULT_MIN_PROVIDERS)
     s.store(CYCLE_TOPOS_KEY, DEFAULT_CYCLE_TOPOS)
     s.store(MAX_DEV_BPS_KEY, DEFAULT_MAX_DEV_BPS)
     s.store(CB_BPS_KEY, DEFAULT_CB_BPS)
-    s.store(MAX_STALE_KEY, DEFAULT_MAX_STALE_TOPOS)
     s.store(SLASH_BPS_KEY, DEFAULT_SLASH_BPS)
+    s.store(REWARD_PER_CYCLE_KEY, DEFAULT_REWARD_PER_CYCLE)
+    s.store(AUTO_SCHEDULE_KEY, true)
     s.store(PROVIDER_COUNT_KEY, 0u64)
     s.store(FEED_COUNT_KEY, 0u64)
     s.store(TOTAL_STAKED_KEY, 0u64)
     s.store(FEES_OWED_KEY, 0u64)
+    s.store(UNCLAIMED_REWARDS_KEY, 0u64)
     return 0
 }
 
-// 1. Admin guard
-fn only_admin() {
+// 1. Governance guard (contract-caller only once locked)
+fn only_gov() {
     let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
     let admin_opt: optional<Address> = s.load(ADMIN_KEY)
     require(admin_opt.is_some(), "noadmin")
     let caller_opt: optional<Address> = get_caller()
@@ -125,142 +184,84 @@ fn only_admin() {
     require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
 }
 
-// 2. Overflow-checked u64 addition
+// 2. Bootstrap-only guard (disabled forever by lock_governance)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 3. Overflow-checked u64 addition
 fn checked_add(a: u64, b: u64) -> u64 {
     let sum: u128 = (a as u128) + (b as u128)
     require(sum <= 18446744073709551615u128, "ovf")
     return sum as u64
 }
 
-// 3. Feed field key ("f:<id>:<field>")
+// 4. Feed field key ("f:<id>:<field>")
 fn feed_key(feed_id: u64, field: string) -> string {
     return FEED_PREFIX + feed_id.to_string(10u32) + ":" + field
 }
 
-// 4. Submission price key
+// 5. Submission price key
 fn sub_key(feed_id: u64, cycle: u64, provider: Address) -> string {
     return SUB_PREFIX + feed_id.to_string(10u32) + ":" + cycle.to_string(10u32) + ":" + provider.to_string()
 }
 
-// 5. Submission presence key
+// 6. Submission presence key
 fn sub_flag_key(feed_id: u64, cycle: u64, provider: Address) -> string {
     return SUB_FLAG_PREFIX + feed_id.to_string(10u32) + ":" + cycle.to_string(10u32) + ":" + provider.to_string()
 }
 
-// 6. Provider index key
+// 7. Scheduled-aggregation attempt marker key
+fn sched_flag_key(feed_id: u64, cycle: u64) -> string {
+    return SCHED_FLAG_PREFIX + feed_id.to_string(10u32) + ":" + cycle.to_string(10u32)
+}
+
+// 8. Provider slot key
 fn prov_idx_key(index: u64) -> string {
     return PROV_IDX_PREFIX + index.to_string(10u32)
 }
 
-// 7. Register as oracle provider (attaches stake >= min_stake)
-entry register_provider() -> u64 {
+// 9. Uncommitted XEL balance available for provider rewards & auto-scheduling gas
+fn free_xel_balance() -> u64 {
     let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    let active_key: string = PROV_ACTIVE_PREFIX + caller.to_string()
-    require(s.load(active_key).unwrap_or(false) == false, "exists")
-
-    let pcount: u64 = s.load(PROVIDER_COUNT_KEY).unwrap_or(0)
-    require(pcount < MAX_PROVIDERS, "full")
-
-    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
-    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
-    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
-    require(dep >= min_stake, "lowstake")
-
-    s.store(prov_idx_key(pcount), caller)
-    s.store(PROVIDER_COUNT_KEY, pcount + 1)
-    s.store(PROV_STAKE_PREFIX + caller.to_string(), dep)
-    s.store(active_key, true)
-    s.store(PROV_PENDING_PREFIX + caller.to_string(), 0u64)
-    s.store(PROV_UNLOCK_PREFIX + caller.to_string(), 0u64)
-    let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
-    s.store(TOTAL_STAKED_KEY, checked_add(total, dep))
-
-    emit_event(EV_PROVIDER_REGISTERED, [caller.to_string(), dep.to_string(10u32)])
-    return pcount
-}
-
-// 8. Increase active stake
-entry add_stake() -> u64 {
-    let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    let is_active: bool = s.load(PROV_ACTIVE_PREFIX + caller.to_string()).unwrap_or(false)
-    require(is_active, "notprov")
-
-    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
-    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
-    require(dep > 0, "nodep")
-
-    let skey: string = PROV_STAKE_PREFIX + caller.to_string()
-    let cur: u64 = s.load(skey).unwrap_or(0)
-    s.store(skey, checked_add(cur, dep))
-    let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
-    s.store(TOTAL_STAKED_KEY, checked_add(total, dep))
-    emit_event(EV_STAKE_ADDED, [caller.to_string(), dep.to_string(10u32)])
-    return 0
-}
-
-// 9. Request unstake (starts mandatory unbonding delay; disables submissions)
-entry request_unstake(amount: u64) -> u64 {
-    let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    require(amount > 0, "badamt")
-
-    let skey: string = PROV_STAKE_PREFIX + caller.to_string()
-    let cur: u64 = s.load(skey).unwrap_or(0)
-    require(amount <= cur, "insstake")
-
-    let rem: u64 = cur - amount
-    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
-    if rem < min_stake {
-        s.store(PROV_ACTIVE_PREFIX + caller.to_string(), false)
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let stake_asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(xel)
+    let xel_bal: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let reserved: u64 = s.load(UNCLAIMED_REWARDS_KEY).unwrap_or(0)
+    if stake_asset == xel {
+        reserved = checked_add(reserved, s.load(TOTAL_STAKED_KEY).unwrap_or(0))
+        reserved = checked_add(reserved, s.load(FEES_OWED_KEY).unwrap_or(0))
     }
-
-    s.store(skey, rem)
-    let pkey: string = PROV_PENDING_PREFIX + caller.to_string()
-    let pend: u64 = s.load(pkey).unwrap_or(0)
-    s.store(pkey, checked_add(pend, amount))
-    let unbond: u64 = s.load(UNBOND_TOPOS_KEY).unwrap_or(DEFAULT_UNBOND_TOPOS)
-    let unlock_topo: u64 = checked_add(get_current_topoheight(), unbond)
-    s.store(PROV_UNLOCK_PREFIX + caller.to_string(), unlock_topo)
-    emit_event(EV_UNSTAKE_REQUESTED, [caller.to_string(), amount.to_string(10u32), unlock_topo.to_string(10u32)])
-    return unlock_topo
+    return xel_bal > reserved ? xel_bal - reserved : 0
 }
 
-// 10. Withdraw unbonded stake (still slashable until withdrawn!)
-entry withdraw_unstake() -> u64 {
+// 10. Update rolling 3-cycle TWAP window
+fn update_twap(feed_id: u64, price: u64) -> u64 {
     let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-
-    let pkey: string = PROV_PENDING_PREFIX + caller.to_string()
-    let pend: u64 = s.load(pkey).unwrap_or(0)
-    require(pend > 0, "nothing")
-    let unlock: u64 = s.load(PROV_UNLOCK_PREFIX + caller.to_string()).unwrap_or(0)
-    require(get_current_topoheight() >= unlock, "locked")
-
-    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
-    s.store(pkey, 0u64)
-    let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
-    require(total >= pend, "accerr")
-    s.store(TOTAL_STAKED_KEY, total - pend)
-
-    let ok: bool = transfer(caller, pend, asset)
-    require(ok, "txfail")
-    emit_event(EV_UNSTAKE_WITHDRAWN, [caller.to_string(), pend.to_string(10u32)])
-    return pend
+    let p0: u64 = s.load(feed_key(feed_id, "p0")).unwrap_or(0)
+    let p1: u64 = s.load(feed_key(feed_id, "p1")).unwrap_or(0)
+    let hn: u64 = s.load(feed_key(feed_id, "hn")).unwrap_or(0)
+    s.store(feed_key(feed_id, "p2"), p1)
+    s.store(feed_key(feed_id, "p1"), p0)
+    s.store(feed_key(feed_id, "p0"), price)
+    let next_hn: u64 = hn < 3 ? hn + 1 : 3
+    s.store(feed_key(feed_id, "hn"), next_hn)
+    let sum: u128 = price as u128
+    if next_hn >= 2 { sum = sum + (p0 as u128) }
+    if next_hn >= 3 { sum = sum + (p1 as u128) }
+    let twap: u64 = (sum / (next_hn as u128)) as u64
+    s.store(feed_key(feed_id, "tw"), twap)
+    return twap
 }
 
-// 11. Add a price feed (admin only)
-entry add_feed(name: string, min_price: u64, max_price: u64, max_stale_topos: u64) -> u64 {
-    only_admin()
+// 11. Internal feed creation helper
+fn do_add_feed(name: string, min_price: u64, max_price: u64, max_stale_topos: u64) {
     let s: Storage = Storage::new()
     let fc: u64 = s.load(FEED_COUNT_KEY).unwrap_or(0)
     require(fc < MAX_FEEDS, "full")
@@ -272,83 +273,39 @@ entry add_feed(name: string, min_price: u64, max_price: u64, max_stale_topos: u6
     s.store(feed_key(fc, "mx"), max_price)
     s.store(feed_key(fc, "ms"), max_stale_topos)
     s.store(feed_key(fc, "px"), 0u64)
+    s.store(feed_key(fc, "tw"), 0u64)
+    s.store(feed_key(fc, "p0"), 0u64)
+    s.store(feed_key(fc, "p1"), 0u64)
+    s.store(feed_key(fc, "p2"), 0u64)
+    s.store(feed_key(fc, "hn"), 0u64)
     s.store(feed_key(fc, "tp"), 0u64)
     s.store(feed_key(fc, "cb"), false)
+    s.store(feed_key(fc, "bp"), false)
     s.store(feed_key(fc, "lc"), 0u64)
+    s.store(feed_key(fc, "ha"), false)
     s.store(FEED_COUNT_KEY, fc + 1)
-    emit_event(EV_FEED_ADDED, [fc.to_string(10u32), name])
-    return fc
+    fire_rpc_event(EV_FEED_ADDED, [fc.to_string(10u32), name])
 }
 
-// 12. Pause/unpause a feed (sets/clears cb flag; never forges a price)
-entry set_feed_paused(feed_id: u64, paused: bool) -> u64 {
-    only_admin()
+// 12. Shared closed-cycle stake-weighted median aggregation, slashing & rewards
+fn do_aggregate(feed_id: u64, cycle: u64, reporter_opt: optional<Address>) {
     let s: Storage = Storage::new()
-    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
-    s.store(feed_key(feed_id, "cb"), paused)
-    if paused {
-        emit_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), "admin"])
-    } else {
-        emit_event(EV_CB_RESET, [feed_id.to_string(10u32)])
-    }
-    return 0
-}
-
-// 13. Reset a tripped circuit breaker (admin)
-entry reset_feed_cb(feed_id: u64) -> u64 {
-    only_admin()
-    let s: Storage = Storage::new()
-    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
-    s.store(feed_key(feed_id, "cb"), false)
-    emit_event(EV_CB_RESET, [feed_id.to_string(10u32)])
-    return 0
-}
-
-// 14. Submit a price observation for the current cycle
-entry submit_price(feed_id: u64, price: u64) -> u64 {
-    let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    let is_active: bool = s.load(PROV_ACTIVE_PREFIX + caller.to_string()).unwrap_or(false)
-    require(is_active, "notprov")
-    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
-    require(s.load(PROV_STAKE_PREFIX + caller.to_string()).unwrap_or(0) >= min_stake, "lowstake")
-
     require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
     require(s.load(feed_key(feed_id, "cb")).unwrap_or(false) == false, "cb")
-
-    let min_p: u64 = s.load(feed_key(feed_id, "mn")).unwrap_or(1)
-    let max_p: u64 = s.load(feed_key(feed_id, "mx")).unwrap_or(0)
-    require(price >= min_p && price <= max_p, "range")
 
     let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
-    let cycle: u64 = get_current_topoheight() / cyc_len
-    let fkey: string = sub_flag_key(feed_id, cycle, caller)
-    require(s.load(fkey).unwrap_or(false) == false, "dup")
+    let cur_cycle: u64 = get_current_topoheight() / cyc_len
+    require(cycle < cur_cycle, "open_cyc")
 
-    s.store(fkey, true)
-    s.store(sub_key(feed_id, cycle, caller), price)
-    emit_event(EV_PRICE_SUBMITTED, [feed_id.to_string(10u32), cycle.to_string(10u32), price.to_string(10u32)])
-    return cycle
-}
-
-// 15. Permissionless aggregation: pure stake-weighted median + bounded slash
-entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
-    let s: Storage = Storage::new()
-    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
-    require(s.load(feed_key(feed_id, "cb")).unwrap_or(false) == false, "cb")
+    let has_agg: bool = s.load(feed_key(feed_id, "ha")).unwrap_or(false)
     let last_cyc: u64 = s.load(feed_key(feed_id, "lc")).unwrap_or(0)
-    require(cycle > last_cyc, "stale_cyc")
-
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let reporter: Address = caller_opt.expect("guarded")
+    if has_agg {
+        require(cycle > last_cyc, "stale_cyc")
+    }
 
     let pcount: u64 = s.load(PROVIDER_COUNT_KEY).unwrap_or(0)
     let prices: u64[] = []
     let stakes: u64[] = []
-    let addrs: Address[] = []
     let total_weight: u128 = 0u128
 
     for i: u64 = 0; i < MAX_PROVIDERS; i += 1 {
@@ -364,7 +321,6 @@ entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
                     if st > 0 && px_opt.is_some() {
                         prices.push(px_opt.expect("guarded"))
                         stakes.push(st)
-                        addrs.push(addr)
                         total_weight = total_weight + (st as u128)
                     }
                 }
@@ -377,24 +333,21 @@ entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
     require(n >= min_prov, "quorum")
     require(total_weight > 0u128, "noweight")
 
-    // Static-bounded insertion sort by price (MAX_PROVIDERS = 32)
+    // Static-bounded bubble sort by price (MAX_PROVIDERS = 32).
+    // `+ 0` detaches ArrayCall ValuePointers to avoid xelis-vm swap aliasing.
     for a: u64 = 0; a < MAX_PROVIDERS; a += 1 {
         if a < n {
             for b: u64 = 0; b < MAX_PROVIDERS; b += 1 {
                 if b + 1 < n && b < n - 1 - a {
-                    let pa: u64 = prices[b as u32]
-                    let pb: u64 = prices[(b + 1) as u32]
+                    let pa: u64 = prices[b as u32] + 0
+                    let pb: u64 = prices[(b + 1) as u32] + 0
                     if pa > pb {
                         prices[b as u32] = pb
                         prices[(b + 1) as u32] = pa
-                        let sa: u64 = stakes[b as u32]
-                        let sb: u64 = stakes[(b + 1) as u32]
+                        let sa: u64 = stakes[b as u32] + 0
+                        let sb: u64 = stakes[(b + 1) as u32] + 0
                         stakes[b as u32] = sb
                         stakes[(b + 1) as u32] = sa
-                        let aa: Address = addrs[b as u32]
-                        let ab: Address = addrs[(b + 1) as u32]
-                        addrs[b as u32] = ab
-                        addrs[(b + 1) as u32] = aa
                     }
                 }
             }
@@ -404,7 +357,7 @@ entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
     // Pure stake-weighted median (Sybil-resistant by construction)
     let half: u128 = (total_weight + 1u128) / 2u128
     let cum: u128 = 0u128
-    let median: u64 = prices[0u32]
+    let median: u64 = prices[0u32] + 0
     let found: bool = false
     for m: u64 = 0; m < MAX_PROVIDERS; m += 1 {
         if m < n && !found {
@@ -416,116 +369,510 @@ entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
         }
     }
 
-    // Circuit breaker against sudden jumps vs previous price
+    // Circuit breaker against sudden jumps (bypassable once via gov_reset_cb_with_anchor)
     let prev: u64 = s.load(feed_key(feed_id, "px")).unwrap_or(0)
-    if prev > 0 {
+    let bypass: bool = s.load(feed_key(feed_id, "bp")).unwrap_or(false)
+    if prev > 0 && !bypass {
         let diff: u64 = median > prev ? median - prev : prev - median
         let jump_bps: u128 = (diff as u128) * 10000u128 / (prev as u128)
         let cb_bps: u64 = s.load(CB_BPS_KEY).unwrap_or(DEFAULT_CB_BPS)
         if jump_bps > (cb_bps as u128) {
             s.store(feed_key(feed_id, "cb"), true)
             s.store(feed_key(feed_id, "lc"), cycle)
-            emit_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), jump_bps.to_string(10u32)])
-            return 0
+            s.store(feed_key(feed_id, "ha"), true)
+            fire_rpc_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), jump_bps.to_string(10u32)])
+            return
         }
     }
+    if bypass {
+        s.store(feed_key(feed_id, "bp"), false)
+    }
 
-    // Slash outliers deviating > max_dev_bps from the stake-weighted median
+    // Slash ALL cycle submitters deviating > max_dev_bps (even if they requested unstake)
+    // and collect honest providers eligible for cycle reward payout.
     let max_dev: u64 = s.load(MAX_DEV_BPS_KEY).unwrap_or(DEFAULT_MAX_DEV_BPS)
     let slash_bps: u64 = s.load(SLASH_BPS_KEY).unwrap_or(DEFAULT_SLASH_BPS)
     let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let min_s: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
     let total_burn: u64 = 0
     let total_bounty: u64 = 0
     let total_fee: u64 = 0
+    let honest: Address[] = []
 
     for k: u64 = 0; k < MAX_PROVIDERS; k += 1 {
-        if k < n {
-            let pk: u64 = prices[k as u32]
-            let pdiff: u64 = pk > median ? pk - median : median - pk
-            let dev_bps: u128 = (pdiff as u128) * 10000u128 / (median as u128)
-            if dev_bps > (max_dev as u128) {
-                let bad: Address = addrs[k as u32]
-                let bkey: string = PROV_STAKE_PREFIX + bad.to_string()
-                let pkey: string = PROV_PENDING_PREFIX + bad.to_string()
-                let bst: u64 = s.load(bkey).unwrap_or(0)
-                let bpnd: u64 = s.load(pkey).unwrap_or(0)
-                let slash_active: u64 = ((bst as u128) * (slash_bps as u128) / 10000u128) as u64
-                let slash_pending: u64 = ((bpnd as u128) * (slash_bps as u128) / 10000u128) as u64
-                let slash_amt: u64 = checked_add(slash_active, slash_pending)
-                if slash_amt > 0 {
-                    if slash_active > 0 {
-                        s.store(bkey, bst - slash_active)
-                        let min_s: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
-                        if bst - slash_active < min_s {
-                            s.store(PROV_ACTIVE_PREFIX + bad.to_string(), false)
+        if k < pcount {
+            let addr_opt: optional<Address> = s.load(prov_idx_key(k))
+            if addr_opt.is_some() {
+                let p_addr: Address = addr_opt.expect("guarded")
+                let p_sub: bool = s.load(sub_flag_key(feed_id, cycle, p_addr)).unwrap_or(false)
+                if p_sub {
+                    let px_opt: optional<u64> = s.load(sub_key(feed_id, cycle, p_addr))
+                    if px_opt.is_some() {
+                        let pk: u64 = px_opt.expect("guarded")
+                        let pdiff: u64 = pk > median ? pk - median : median - pk
+                        let dev_bps: u128 = (pdiff as u128) * 10000u128 / (median as u128)
+                        if dev_bps > (max_dev as u128) {
+                            let bkey: string = PROV_STAKE_PREFIX + p_addr.to_string()
+                            let pkey: string = PROV_PENDING_PREFIX + p_addr.to_string()
+                            let bst: u64 = s.load(bkey).unwrap_or(0)
+                            let bpnd: u64 = s.load(pkey).unwrap_or(0)
+                            let slash_active: u64 = ((bst as u128) * (slash_bps as u128) / 10000u128) as u64
+                            let slash_pending: u64 = ((bpnd as u128) * (slash_bps as u128) / 10000u128) as u64
+                            let slash_amt: u64 = checked_add(slash_active, slash_pending)
+                            if slash_amt > 0 {
+                                if slash_active > 0 {
+                                    s.store(bkey, bst - slash_active)
+                                    if bst - slash_active < min_s {
+                                        s.store(PROV_ACTIVE_PREFIX + p_addr.to_string(), false)
+                                    }
+                                }
+                                if slash_pending > 0 {
+                                    s.store(pkey, bpnd - slash_pending)
+                                }
+                                let tot: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
+                                require(tot >= slash_amt, "accerr")
+                                s.store(TOTAL_STAKED_KEY, tot - slash_amt)
+                                let b_part: u64 = slash_amt / 2
+                                let r_part: u64 = reporter_opt.is_some() ? (slash_amt / 10) : 0
+                                let f_part: u64 = slash_amt - b_part - r_part
+                                total_burn = checked_add(total_burn, b_part)
+                                total_bounty = checked_add(total_bounty, r_part)
+                                total_fee = checked_add(total_fee, f_part)
+                                fire_rpc_event(EV_SLASHED, [p_addr.to_string(), slash_amt.to_string(10u32)])
+                            }
+                        } else {
+                            let p_act: bool = s.load(PROV_ACTIVE_PREFIX + p_addr.to_string()).unwrap_or(false)
+                            if p_act {
+                                honest.push(p_addr)
+                            }
                         }
                     }
-                    if slash_pending > 0 {
-                        s.store(pkey, bpnd - slash_pending)
-                    }
-                    let tot: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
-                    require(tot >= slash_amt, "accerr")
-                    s.store(TOTAL_STAKED_KEY, tot - slash_amt)
-                    let b_part: u64 = slash_amt / 2
-                    let r_part: u64 = slash_amt / 10
-                    let f_part: u64 = slash_amt - b_part - r_part
-                    total_burn = checked_add(total_burn, b_part)
-                    total_bounty = checked_add(total_bounty, r_part)
-                    total_fee = checked_add(total_fee, f_part)
-                    emit_event(EV_SLASHED, [bad.to_string(), slash_amt.to_string(10u32)])
                 }
             }
         }
     }
 
     s.store(feed_key(feed_id, "px"), median)
+    let twap: u64 = update_twap(feed_id, median)
     s.store(feed_key(feed_id, "tp"), get_current_topoheight())
     s.store(feed_key(feed_id, "lc"), cycle)
+    s.store(feed_key(feed_id, "ha"), true)
 
     if total_fee > 0 {
         let fo: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
         s.store(FEES_OWED_KEY, checked_add(fo, total_fee))
     }
+
+    // Credit honest providers equally from uncommitted XEL reward pool
+    let honest_n: u64 = honest.len() as u64
+    let rpc_target: u64 = s.load(REWARD_PER_CYCLE_KEY).unwrap_or(0)
+    if honest_n > 0 && rpc_target > 0 {
+        let avail: u64 = free_xel_balance()
+        let pot: u64 = rpc_target < avail ? rpc_target : avail
+        let share: u64 = pot / honest_n
+        if share > 0 {
+            let credited_total: u64 = share * honest_n
+            for h: u64 = 0; h < MAX_PROVIDERS; h += 1 {
+                if h < honest_n {
+                    let h_addr: Address = honest[h as u32]
+                    let rkey: string = PROV_REWARD_PREFIX + h_addr.to_string()
+                    s.store(rkey, checked_add(s.load(rkey).unwrap_or(0), share))
+                }
+            }
+            let urw: u64 = s.load(UNCLAIMED_REWARDS_KEY).unwrap_or(0)
+            s.store(UNCLAIMED_REWARDS_KEY, checked_add(urw, credited_total))
+        }
+    }
+
     if total_burn > 0 {
         let ok_burn: bool = burn(total_burn, asset)
         require(ok_burn, "burnfail")
     }
-    if total_bounty > 0 {
-        let ok_rep: bool = transfer(reporter, total_bounty, asset)
+    if total_bounty > 0 && reporter_opt.is_some() {
+        let ok_rep: bool = transfer(reporter_opt.expect("guarded"), total_bounty, asset)
         require(ok_rep, "txfail")
     }
 
-    emit_event(EV_PRICE_AGGREGATED, [feed_id.to_string(10u32), cycle.to_string(10u32), median.to_string(10u32)])
-    return median
+    fire_rpc_event(EV_PRICE_AGGREGATED, [feed_id.to_string(10u32), cycle.to_string(10u32), median.to_string(10u32), twap.to_string(10u32)])
 }
 
-// 16. Admin claims slashing fee pot (never touches provider stakes)
-entry claim_fees(amount: u64) -> u64 {
-    only_admin()
+// 13. Register as oracle provider (or top up & reuse existing slot — zero Sybil x32)
+entry register_provider(feeder: Address) -> u64 {
     let s: Storage = Storage::new()
-    require(amount > 0, "badamt")
-    let fo: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
-    require(amount <= fo, "badamt")
-    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
-    let balance: u64 = get_balance_for_asset(asset).unwrap_or(0)
-    let total_staked: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
-    let available: u64 = balance > total_staked ? balance - total_staked : 0
-    require(amount <= available, "notavail")
     let caller_opt: optional<Address> = get_caller()
     require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    s.store(FEES_OWED_KEY, fo - amount)
-    let ok: bool = transfer(caller, amount, asset)
-    require(ok, "txfail")
-    emit_event(EV_FEES_CLAIMED, [amount.to_string(10u32)])
+    let owner: Address = caller_opt.expect("guarded")
+
+    let f_key_rev: string = FEEDER_OWNER_PREFIX + feeder.to_string()
+    let existing_fo: optional<Address> = s.load(f_key_rev)
+    if existing_fo.is_some() {
+        require(existing_fo.expect("guarded") == owner, "feederdup")
+    }
+
+    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
+    let skey: string = PROV_STAKE_PREFIX + owner.to_string()
+    let cur_stake: u64 = s.load(skey).unwrap_or(0)
+    let new_stake: u64 = checked_add(cur_stake, dep)
+    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
+    require(new_stake >= min_stake, "lowstake")
+
+    let reg_key: string = PROV_REG_PREFIX + owner.to_string()
+    let already_reg: bool = s.load(reg_key).unwrap_or(false)
+    let slot: u64 = 0
+    if !already_reg {
+        let pcount: u64 = s.load(PROVIDER_COUNT_KEY).unwrap_or(0)
+        require(pcount < MAX_PROVIDERS, "full")
+        slot = pcount
+        s.store(prov_idx_key(slot), owner)
+        s.store(PROV_SLOT_PREFIX + owner.to_string(), slot)
+        s.store(reg_key, true)
+        s.store(PROVIDER_COUNT_KEY, pcount + 1)
+    } else {
+        slot = s.load(PROV_SLOT_PREFIX + owner.to_string()).unwrap_or(0)
+        let old_f_opt: optional<Address> = s.load(PROV_FEEDER_PREFIX + owner.to_string())
+        if old_f_opt.is_some() {
+            let old_f: Address = old_f_opt.expect("guarded")
+            if old_f != feeder {
+                s.delete(FEEDER_OWNER_PREFIX + old_f.to_string())
+            }
+        }
+    }
+
+    s.store(skey, new_stake)
+    s.store(PROV_ACTIVE_PREFIX + owner.to_string(), true)
+    s.store(PROV_FEEDER_PREFIX + owner.to_string(), feeder)
+    s.store(f_key_rev, owner)
+    if dep > 0 {
+        let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
+        s.store(TOTAL_STAKED_KEY, checked_add(total, dep))
+    }
+
+    fire_rpc_event(EV_PROVIDER_REGISTERED, [owner.to_string(), feeder.to_string(), slot.to_string(10u32), new_stake.to_string(10u32)])
     return 0
 }
 
-// 17. Update oracle parameters (bounded)
-entry set_params(min_stake: u64, unbond_topos: u64, min_providers: u64, max_dev_bps: u64, cb_bps: u64, slash_bps: u64) -> u64 {
-    only_admin()
+// 14. Increase active stake (cold owner)
+entry add_stake() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = caller_opt.expect("guarded")
+    require(s.load(PROV_REG_PREFIX + owner.to_string()).unwrap_or(false), "notprov")
+
+    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let skey: string = PROV_STAKE_PREFIX + owner.to_string()
+    let new_stake: u64 = checked_add(s.load(skey).unwrap_or(0), dep)
+    s.store(skey, new_stake)
+    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
+    if new_stake >= min_stake {
+        s.store(PROV_ACTIVE_PREFIX + owner.to_string(), true)
+    }
+    let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
+    s.store(TOTAL_STAKED_KEY, checked_add(total, dep))
+    fire_rpc_event(EV_STAKE_ADDED, [owner.to_string(), dep.to_string(10u32)])
+    return 0
+}
+
+// 15. Rotate hot feeder key without unstaking (cold owner only)
+entry set_feeder(new_feeder: Address) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = caller_opt.expect("guarded")
+    require(s.load(PROV_REG_PREFIX + owner.to_string()).unwrap_or(false), "notprov")
+
+    let existing_fo: optional<Address> = s.load(FEEDER_OWNER_PREFIX + new_feeder.to_string())
+    if existing_fo.is_some() {
+        require(existing_fo.expect("guarded") == owner, "feederdup")
+    }
+    let old_f_opt: optional<Address> = s.load(PROV_FEEDER_PREFIX + owner.to_string())
+    if old_f_opt.is_some() {
+        let old_f: Address = old_f_opt.expect("guarded")
+        if old_f != new_feeder {
+            s.delete(FEEDER_OWNER_PREFIX + old_f.to_string())
+        }
+    }
+    s.store(PROV_FEEDER_PREFIX + owner.to_string(), new_feeder)
+    s.store(FEEDER_OWNER_PREFIX + new_feeder.to_string(), owner)
+    fire_rpc_event(EV_FEEDER_UPDATED, [owner.to_string(), new_feeder.to_string()])
+    return 0
+}
+
+// 16. Request unstake (starts mandatory unbonding delay; slashable until withdrawn)
+entry request_unstake(amount: u64) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = caller_opt.expect("guarded")
+    require(amount > 0, "badamt")
+
+    let skey: string = PROV_STAKE_PREFIX + owner.to_string()
+    let cur: u64 = s.load(skey).unwrap_or(0)
+    require(amount <= cur, "insstake")
+
+    let rem: u64 = cur - amount
+    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
+    if rem < min_stake {
+        s.store(PROV_ACTIVE_PREFIX + owner.to_string(), false)
+    }
+
+    s.store(skey, rem)
+    let pkey: string = PROV_PENDING_PREFIX + owner.to_string()
+    s.store(pkey, checked_add(s.load(pkey).unwrap_or(0), amount))
+    let unbond: u64 = s.load(UNBOND_TOPOS_KEY).unwrap_or(DEFAULT_UNBOND_TOPOS)
+    let unlock_topo: u64 = checked_add(get_current_topoheight(), unbond)
+    let old_unlock: u64 = s.load(PROV_UNLOCK_PREFIX + owner.to_string()).unwrap_or(0)
+    s.store(PROV_UNLOCK_PREFIX + owner.to_string(), unlock_topo > old_unlock ? unlock_topo : old_unlock)
+    fire_rpc_event(EV_UNSTAKE_REQUESTED, [owner.to_string(), amount.to_string(10u32), unlock_topo.to_string(10u32)])
+    return 0
+}
+
+// 17. Withdraw unbonded stake after delay expires (cold owner only)
+entry withdraw_unstake() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = caller_opt.expect("guarded")
+
+    let pkey: string = PROV_PENDING_PREFIX + owner.to_string()
+    let pend: u64 = s.load(pkey).unwrap_or(0)
+    require(pend > 0, "nothing")
+    let unlock: u64 = s.load(PROV_UNLOCK_PREFIX + owner.to_string()).unwrap_or(0)
+    require(get_current_topoheight() >= unlock, "locked")
+
+    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
+    s.store(pkey, 0u64)
+    let total: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
+    require(total >= pend, "accerr")
+    s.store(TOTAL_STAKED_KEY, total - pend)
+
+    let ok: bool = transfer(owner, pend, asset)
+    require(ok, "txfail")
+    fire_rpc_event(EV_UNSTAKE_WITHDRAWN, [owner.to_string(), pend.to_string(10u32)])
+    return 0
+}
+
+// 18. Permissionless GC of fully exited provider slot (frees slot cleanly)
+entry remove_inactive_provider(owner: Address) -> u64 {
+    let s: Storage = Storage::new()
+    let o_str: string = owner.to_string()
+    require(s.load(PROV_REG_PREFIX + o_str).unwrap_or(false), "notprov")
+    require(s.load(PROV_ACTIVE_PREFIX + o_str).unwrap_or(false) == false, "active")
+    require(s.load(PROV_STAKE_PREFIX + o_str).unwrap_or(0) == 0, "hasstake")
+    require(s.load(PROV_PENDING_PREFIX + o_str).unwrap_or(0) == 0, "haspend")
+    require(s.load(PROV_REWARD_PREFIX + o_str).unwrap_or(0) == 0, "hasrew")
+
+    let old_f_opt: optional<Address> = s.load(PROV_FEEDER_PREFIX + o_str)
+    if old_f_opt.is_some() {
+        s.delete(FEEDER_OWNER_PREFIX + old_f_opt.expect("guarded").to_string())
+        s.delete(PROV_FEEDER_PREFIX + o_str)
+    }
+
+    let slot: u64 = s.load(PROV_SLOT_PREFIX + o_str).unwrap_or(0)
+    let pcount: u64 = s.load(PROVIDER_COUNT_KEY).unwrap_or(0)
+    require(pcount > 0, "accerr")
+    let last_idx: u64 = pcount - 1
+    if slot != last_idx {
+        let last_opt: optional<Address> = s.load(prov_idx_key(last_idx))
+        if last_opt.is_some() {
+            let last_owner: Address = last_opt.expect("guarded")
+            s.store(prov_idx_key(slot), last_owner)
+            s.store(PROV_SLOT_PREFIX + last_owner.to_string(), slot)
+        }
+    }
+    s.delete(prov_idx_key(last_idx))
+    s.delete(PROV_SLOT_PREFIX + o_str)
+    s.delete(PROV_REG_PREFIX + o_str)
+    s.store(PROVIDER_COUNT_KEY, last_idx)
+    fire_rpc_event(EV_PROVIDER_REMOVED, [o_str, slot.to_string(10u32)])
+    return 0
+}
+
+// 19. ScheduledExecution callback (also safely permissionless for closed cycles)
+pub fn scheduled_aggregate(feed_id: u64, cycle: u64) -> u64 {
+    do_aggregate(feed_id, cycle, null)
+    return 0
+}
+
+// 20. Submit price observation (hot feeder OR cold owner) + auto-schedule aggregation
+entry submit_price(feed_id: u64, price: u64) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let fo_opt: optional<Address> = s.load(FEEDER_OWNER_PREFIX + caller.to_string())
+    let owner: Address = fo_opt.is_some() ? fo_opt.expect("guarded") : caller
+
+    let is_active: bool = s.load(PROV_ACTIVE_PREFIX + owner.to_string()).unwrap_or(false)
+    require(is_active, "notprov")
+    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
+    require(s.load(PROV_STAKE_PREFIX + owner.to_string()).unwrap_or(0) >= min_stake, "lowstake")
+
+    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
+    require(s.load(feed_key(feed_id, "cb")).unwrap_or(false) == false, "cb")
+
+    let min_p: u64 = s.load(feed_key(feed_id, "mn")).unwrap_or(1)
+    let max_p: u64 = s.load(feed_key(feed_id, "mx")).unwrap_or(0)
+    require(price >= min_p && price <= max_p, "range")
+
+    let now: u64 = get_current_topoheight()
+    let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
+    let cycle: u64 = now / cyc_len
+    let fkey: string = sub_flag_key(feed_id, cycle, owner)
+    require(s.load(fkey).unwrap_or(false) == false, "dup")
+
+    s.store(fkey, true)
+    s.store(sub_key(feed_id, cycle, owner), price)
+
+    // Best-effort native ScheduledExecution auto-aggregation at cycle close
+    let auto_sch: bool = s.load(AUTO_SCHEDULE_KEY).unwrap_or(true)
+    if auto_sch {
+        let sck: string = sched_flag_key(feed_id, cycle)
+        let sc_done: bool = s.load(sck).unwrap_or(false)
+        if sc_done == false {
+            let target_topo: u64 = checked_add(checked_add(cycle, 1) * cyc_len, 0)
+            let needed: u64 = checked_add(SCHEDULED_AGG_MAX_GAS, checked_add(get_cost_per_scheduled_execution(), 20000))
+            if target_topo > now && free_xel_balance() >= needed {
+                s.store(sck, true)
+                let se_opt: optional<ScheduledExecution> = ScheduledExecution::new_at_topoheight(
+                    scheduled_aggregate,
+                    [feed_id, cycle],
+                    SCHEDULED_AGG_MAX_GAS,
+                    true,
+                    target_topo
+                )
+                if se_opt.is_none() {
+                    s.store(sck, false)
+                }
+            }
+        }
+    }
+
+    fire_rpc_event(EV_PRICE_SUBMITTED, [feed_id.to_string(10u32), cycle.to_string(10u32), price.to_string(10u32)])
+    return 0
+}
+
+// 21. Permissionless fallback aggregation for any closed cycle
+entry aggregate_feed(feed_id: u64, cycle: u64) -> u64 {
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    do_aggregate(feed_id, cycle, caller_opt)
+    return 0
+}
+
+// 22. Claim accumulated XEL rewards for honest submissions (cold owner only)
+entry claim_rewards() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let owner: Address = caller_opt.expect("guarded")
+    let rkey: string = PROV_REWARD_PREFIX + owner.to_string()
+    let reward: u64 = s.load(rkey).unwrap_or(0)
+    require(reward > 0, "noreward")
+    let urw: u64 = s.load(UNCLAIMED_REWARDS_KEY).unwrap_or(0)
+    require(urw >= reward, "accerr")
+
+    s.store(rkey, 0u64)
+    s.store(UNCLAIMED_REWARDS_KEY, urw - reward)
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let ok: bool = transfer(owner, reward, xel)
+    require(ok, "txfail")
+    fire_rpc_event(EV_REWARDS_CLAIMED, [owner.to_string(), reward.to_string(10u32)])
+    return 0
+}
+
+// 23. Attach XEL to top up honest-provider reward reserve
+entry fund_rewards() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    require(dep > 0, "nodep")
+    fire_rpc_event(EV_REWARDS_FUNDED, [dep.to_string(10u32)])
+    return 0
+}
+
+// 24. Permissionless flush of accumulated slashing fees to FeeRouter
+entry flush_fees() -> u64 {
+    let s: Storage = Storage::new()
+    let router_opt: optional<Hash> = s.load(FEE_ROUTER_KEY)
+    require(router_opt.is_some(), "norouter")
+    let router: Hash = router_opt.expect("guarded")
+    let fo: u64 = s.load(FEES_OWED_KEY).unwrap_or(0)
+    require(fo > 0, "nofees")
+
+    let asset: Hash = s.load(STAKE_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let bal: u64 = get_balance_for_asset(asset).unwrap_or(0)
+    let reserved: u64 = s.load(TOTAL_STAKED_KEY).unwrap_or(0)
+    if asset == xel {
+        reserved = checked_add(reserved, s.load(UNCLAIMED_REWARDS_KEY).unwrap_or(0))
+    }
+    let avail: u64 = bal > reserved ? bal - reserved : 0
+    let send_amt: u64 = fo < avail ? fo : avail
+    require(send_amt > 0, "notavail")
+
+    s.store(FEES_OWED_KEY, fo - send_amt)
+    let ok: bool = transfer_contract(router, send_amt, asset)
+    require(ok, "txfail")
+    fire_rpc_event(EV_FEES_FLUSHED, [router.to_hex(), send_amt.to_string(10u32)])
+    return 0
+}
+
+// 25. Set governance contract hash (bootstrap only, before lock)
+entry set_governance(gov: Hash) -> u64 {
+    only_bootstrap()
+    require(gov != Hash::zero(), "badgov")
+    Storage::new().store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 26. Permanently lock governance contract (removes EOA admin override forever)
+entry lock_governance() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    s.store(GOV_LOCKED_KEY, true)
+    s.delete(ADMIN_KEY)
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    return 0
+}
+
+// 27. Bootstrap add_feed (before lock_governance)
+entry add_feed(name: string, min_price: u64, max_price: u64, max_stale_topos: u64) -> u64 {
+    only_bootstrap()
+    do_add_feed(name, min_price, max_price, max_stale_topos)
+    return 0
+}
+
+// 28. Bootstrap set_stake_asset (before lock & before any provider)
+entry set_stake_asset(asset: Hash) -> u64 {
+    only_bootstrap()
+    require(asset != Hash::zero(), "badasset")
+    let s: Storage = Storage::new()
+    require(s.load(PROVIDER_COUNT_KEY).unwrap_or(0) == 0, "locked")
+    s.store(STAKE_ASSET_KEY, asset)
+    return 0
+}
+
+// 29. Bootstrap set_fee_router (before lock_governance)
+entry set_fee_router(router: Hash) -> u64 {
+    only_bootstrap()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    return 0
+}
+
+// 30. Governance: update bounded oracle staking/slashing parameters (ACT_SIX_U64)
+pub fn gov_set_params(min_stake: u64, unbond_topos: u64, min_providers: u64, max_dev_bps: u64, cb_bps: u64, slash_bps: u64) -> u64 {
+    only_gov()
     require(min_stake > 0, "badstake")
-    require(unbond_topos >= 720, "badunbond")
+    require(unbond_topos >= MIN_UNBOND_TOPOS && unbond_topos <= MAX_UNBOND_TOPOS, "badunbond")
     require(min_providers >= 1 && min_providers <= MAX_PROVIDERS, "badprov")
     require(max_dev_bps >= 50 && max_dev_bps <= 2000, "baddev")
     require(cb_bps >= max_dev_bps && cb_bps <= 5000, "badcb")
@@ -540,30 +887,74 @@ entry set_params(min_stake: u64, unbond_topos: u64, min_providers: u64, max_dev_
     return 0
 }
 
-// 18. Two-step admin transfer
-entry propose_admin(nominee: Address) -> u64 {
-    only_admin()
-    Storage::new().store(NOMINEE_KEY, nominee)
-    return 0
-}
-
-// 19. Accept admin role
-entry accept_admin() -> u64 {
+// 31. Governance: update cycle length, reward per cycle & auto-schedule (ACT_TWO_U64_BOOL)
+pub fn gov_set_cycle_and_reward(cycle_topos: u64, reward_per_cycle: u64, auto_schedule: bool) -> u64 {
+    only_gov()
+    require(cycle_topos >= MIN_CYCLE_TOPOS && cycle_topos <= MAX_CYCLE_TOPOS, "badcyc")
     let s: Storage = Storage::new()
-    let caller_opt: optional<Address> = get_caller()
-    require(caller_opt.is_some(), "walletonly")
-    let caller: Address = caller_opt.expect("guarded")
-    let nom_opt: optional<Address> = s.load(NOMINEE_KEY)
-    require(nom_opt.is_some(), "nonom")
-    require(caller == nom_opt.expect("guarded"), "notauth")
-    s.store(ADMIN_KEY, caller)
-    s.delete(NOMINEE_KEY)
+    s.store(CYCLE_TOPOS_KEY, cycle_topos)
+    s.store(REWARD_PER_CYCLE_KEY, reward_per_cycle)
+    s.store(AUTO_SCHEDULE_KEY, auto_schedule)
     return 0
 }
 
-// 20. Set stake asset before any provider registers (admin only)
-entry set_stake_asset(asset: Hash) -> u64 {
-    only_admin()
+// 32. Governance: add a new price feed (ACT_STR_THREE_U64)
+pub fn gov_add_feed(name: string, min_price: u64, max_price: u64, max_stale_topos: u64) -> u64 {
+    only_gov()
+    do_add_feed(name, min_price, max_price, max_stale_topos)
+    return 0
+}
+
+// 33. Governance/Guardian: pause or unpause a feed (ACT_U64_BOOL)
+pub fn gov_set_feed_paused(feed_id: u64, paused: bool) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
+    s.store(feed_key(feed_id, "cb"), paused)
+    if paused {
+        fire_rpc_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), "gov"])
+    } else {
+        fire_rpc_event(EV_CB_RESET, [feed_id.to_string(10u32)])
+    }
+    return 0
+}
+
+// 34. Governance: reset tripped CB with bounded anchor OR one-time bypass (ACT_TWO_U64)
+pub fn gov_reset_cb_with_anchor(feed_id: u64, new_anchor: u64) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
+    s.store(feed_key(feed_id, "cb"), false)
+    if new_anchor > 0 {
+        let min_p: u64 = s.load(feed_key(feed_id, "mn")).unwrap_or(1)
+        let max_p: u64 = s.load(feed_key(feed_id, "mx")).unwrap_or(0)
+        require(new_anchor >= min_p && new_anchor <= max_p, "range")
+        s.store(feed_key(feed_id, "px"), new_anchor)
+        s.store(feed_key(feed_id, "tw"), new_anchor)
+        s.store(feed_key(feed_id, "p0"), new_anchor)
+        s.store(feed_key(feed_id, "p1"), 0u64)
+        s.store(feed_key(feed_id, "p2"), 0u64)
+        s.store(feed_key(feed_id, "hn"), 1u64)
+        s.store(feed_key(feed_id, "tp"), get_current_topoheight())
+        s.store(feed_key(feed_id, "bp"), false)
+    } else {
+        s.store(feed_key(feed_id, "bp"), true)
+    }
+    fire_rpc_event(EV_CB_RESET, [feed_id.to_string(10u32), new_anchor.to_string(10u32)])
+    return 0
+}
+
+// 35. Governance: update FeeRouter target (ACT_HASH)
+pub fn gov_set_fee_router(router: Hash) -> u64 {
+    only_gov()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    return 0
+}
+
+// 36. Governance: set stake asset before any provider registers (ACT_HASH)
+pub fn gov_set_stake_asset(asset: Hash) -> u64 {
+    only_gov()
     require(asset != Hash::zero(), "badasset")
     let s: Storage = Storage::new()
     require(s.load(PROVIDER_COUNT_KEY).unwrap_or(0) == 0, "locked")
@@ -571,7 +962,7 @@ entry set_stake_asset(asset: Hash) -> u64 {
     return 0
 }
 
-// 21. Read latest price (checks cb & staleness)
+// 37. Read latest spot price (checks cb & staleness)
 pub fn get_price(feed_id: u64) -> (u64, u64, bool) {
     let s: Storage = Storage::new()
     let px: u64 = s.load(feed_key(feed_id, "px")).unwrap_or(0)
@@ -582,46 +973,68 @@ pub fn get_price(feed_id: u64) -> (u64, u64, bool) {
     return (px, tp, fresh)
 }
 
-// 22. Read feed metadata
-pub fn get_feed_info(feed_id: u64) -> (string, u64, u64, u64, bool) {
+// 38. Read rolling 3-cycle TWAP (checks cb & staleness)
+pub fn get_twap(feed_id: u64) -> (u64, u64, bool) {
+    let s: Storage = Storage::new()
+    let tw: u64 = s.load(feed_key(feed_id, "tw")).unwrap_or(0)
+    let tp: u64 = s.load(feed_key(feed_id, "tp")).unwrap_or(0)
+    let cb: bool = s.load(feed_key(feed_id, "cb")).unwrap_or(false)
+    let ms: u64 = s.load(feed_key(feed_id, "ms")).unwrap_or(DEFAULT_MAX_STALE_TOPOS)
+    let fresh: bool = !cb && tw > 0 && get_current_topoheight() <= tp + ms
+    return (tw, tp, fresh)
+}
+
+// 39. Read feed metadata
+pub fn get_feed_info(feed_id: u64) -> (string, u64, u64, u64, u64, u64, bool, u64) {
     let s: Storage = Storage::new()
     return (
         s.load(feed_key(feed_id, "nm")).unwrap_or(""),
         s.load(feed_key(feed_id, "mn")).unwrap_or(0),
         s.load(feed_key(feed_id, "mx")).unwrap_or(0),
         s.load(feed_key(feed_id, "ms")).unwrap_or(0),
-        s.load(feed_key(feed_id, "cb")).unwrap_or(false)
+        s.load(feed_key(feed_id, "px")).unwrap_or(0),
+        s.load(feed_key(feed_id, "tw")).unwrap_or(0),
+        s.load(feed_key(feed_id, "cb")).unwrap_or(false),
+        s.load(feed_key(feed_id, "lc")).unwrap_or(0)
     )
 }
 
-// 23. Read provider status
-pub fn get_provider_info(provider: Address) -> (u64, bool, u64, u64) {
+// 40. Read provider status & unclaimed rewards
+pub fn get_provider_info(owner: Address) -> (u64, u64, u64, u64, bool, string) {
     let s: Storage = Storage::new()
-    let k: string = provider.to_string()
+    let k: string = owner.to_string()
+    let f_opt: optional<Address> = s.load(PROV_FEEDER_PREFIX + k)
+    let f_str: string = f_opt.is_some() ? f_opt.expect("guarded").to_string() : ""
     return (
         s.load(PROV_STAKE_PREFIX + k).unwrap_or(0),
-        s.load(PROV_ACTIVE_PREFIX + k).unwrap_or(false),
         s.load(PROV_PENDING_PREFIX + k).unwrap_or(0),
-        s.load(PROV_UNLOCK_PREFIX + k).unwrap_or(0)
+        s.load(PROV_UNLOCK_PREFIX + k).unwrap_or(0),
+        s.load(PROV_REWARD_PREFIX + k).unwrap_or(0),
+        s.load(PROV_ACTIVE_PREFIX + k).unwrap_or(false),
+        f_str
     )
 }
 
-// 24. Read global config
-pub fn get_config() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+// 41. Read oracle configuration
+pub fn get_config() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, bool, bool) {
     let s: Storage = Storage::new()
     return (
         s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE),
         s.load(UNBOND_TOPOS_KEY).unwrap_or(DEFAULT_UNBOND_TOPOS),
         s.load(MIN_PROVIDERS_KEY).unwrap_or(DEFAULT_MIN_PROVIDERS),
+        s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS),
         s.load(MAX_DEV_BPS_KEY).unwrap_or(DEFAULT_MAX_DEV_BPS),
         s.load(CB_BPS_KEY).unwrap_or(DEFAULT_CB_BPS),
         s.load(SLASH_BPS_KEY).unwrap_or(DEFAULT_SLASH_BPS),
+        s.load(REWARD_PER_CYCLE_KEY).unwrap_or(DEFAULT_REWARD_PER_CYCLE),
         s.load(PROVIDER_COUNT_KEY).unwrap_or(0),
-        s.load(FEED_COUNT_KEY).unwrap_or(0)
+        s.load(TOTAL_STAKED_KEY).unwrap_or(0),
+        s.load(AUTO_SCHEDULE_KEY).unwrap_or(true),
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
     )
 }
 
-// 25. Version
+// 42. Version
 pub fn get_version() -> string {
     return VERSION
 }

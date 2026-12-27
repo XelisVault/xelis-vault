@@ -1,7 +1,7 @@
 {
   "data": [
     {
-      "entry_id": 8,
+      "entry_id": 16,
       "name": "stake",
       "outputs": "u64",
       "params": [
@@ -13,14 +13,40 @@
       "type": "entry"
     },
     {
-      "entry_id": 9,
+      "entry_id": 17,
+      "name": "extend_lock",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "lock_topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
       "name": "unstake",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 10,
+      "entry_id": 19,
+      "name": "sync_rewards",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 20,
+      "name": "claim_rewards",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 21,
       "name": "propose",
       "outputs": "u64",
       "params": [
@@ -33,18 +59,62 @@
           "type": "u16"
         },
         {
-          "name": "description",
+          "name": "action_type",
+          "type": "u8"
+        },
+        {
+          "name": "u0",
+          "type": "u64"
+        },
+        {
+          "name": "u1",
+          "type": "u64"
+        },
+        {
+          "name": "u2",
+          "type": "u64"
+        },
+        {
+          "name": "u3",
+          "type": "u64"
+        },
+        {
+          "name": "u4",
+          "type": "u64"
+        },
+        {
+          "name": "u5",
+          "type": "u64"
+        },
+        {
+          "name": "h0",
+          "type": "Hash"
+        },
+        {
+          "name": "a0",
+          "type": "Address"
+        },
+        {
+          "name": "b0",
+          "type": "bool"
+        },
+        {
+          "name": "s0",
           "type": "string"
         },
         {
           "name": "delay_topos",
           "type": "u64"
+        },
+        {
+          "name": "description",
+          "type": "string"
         }
       ],
       "type": "entry"
     },
     {
-      "entry_id": 11,
+      "entry_id": 22,
       "name": "vote",
       "outputs": "u64",
       "params": [
@@ -60,7 +130,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 12,
+      "entry_id": 23,
       "name": "queue_proposal",
       "outputs": "u64",
       "params": [
@@ -72,7 +142,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 13,
+      "entry_id": 24,
       "name": "execute_proposal",
       "outputs": "u64",
       "params": [
@@ -84,7 +154,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 14,
+      "entry_id": 25,
       "name": "cancel_proposal",
       "outputs": "u64",
       "params": [
@@ -96,7 +166,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 15,
+      "entry_id": 26,
       "name": "propose_guardian_op",
       "outputs": "u64",
       "params": [
@@ -109,6 +179,14 @@
           "type": "Address"
         },
         {
+          "name": "target_hash",
+          "type": "Hash"
+        },
+        {
+          "name": "chunk_id",
+          "type": "u16"
+        },
+        {
           "name": "value",
           "type": "u64"
         }
@@ -116,7 +194,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 16,
+      "entry_id": 27,
       "name": "confirm_guardian_op",
       "outputs": "u64",
       "params": [
@@ -128,7 +206,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 17,
+      "entry_id": 28,
       "name": "execute_guardian_op",
       "outputs": "u64",
       "params": [
@@ -140,12 +218,16 @@
       "type": "entry"
     },
     {
-      "entry_id": 18,
-      "name": "set_vlt_asset",
+      "entry_id": 29,
+      "name": "set_assets",
       "outputs": "u64",
       "params": [
         {
-          "name": "asset",
+          "name": "vlt",
+          "type": "Hash"
+        },
+        {
+          "name": "xusd",
           "type": "Hash"
         }
       ],

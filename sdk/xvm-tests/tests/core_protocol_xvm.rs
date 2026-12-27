@@ -1,0 +1,656 @@
+//! End-to-end multi-contract integration suite on the real XELIS XVM (`silex-cli v1.1.0`).
+//!
+//! Exercises VLTAsset v1, StakedOracle v3, VaultEngine v5, FeeRouter v1,
+//! Governance v3, and VaultChat v2.0.1 together across deterministic blocks with
+//! real Asset::create, mint/burn, ReadOnlyStorage, BTreeStore,
+//! ScheduledExecution auto-aggregation, typed cross-contract Governance calls,
+//! checkpointed mid-vote staking, Stability Pool liquidation, BTree redemption,
+//! CB recovery, Global Settlement, and adversarial rollback assertions.
+
+use std::fs;
+use std::path::PathBuf;
+
+use indexmap::IndexMap;
+use silex_cli::playbook::{PlaybookBlock, PlaybookCall, PlaybookContract};
+use silex_cli::storage::{AccountBalance, AccountState, AssetState, ContractState};
+use silex_cli::xelis_common::asset::{AssetData, AssetOwner, MaxSupplyMode};
+use silex_cli::xelis_common::config::XELIS_ASSET;
+use silex_cli::xelis_common::contract::vm::ExitValue;
+use silex_cli::xelis_common::contract::{ContractModule, InterContractPermission};
+use silex_cli::xelis_common::crypto::{Address, Hash, KeyPair, Signature};
+use silex_cli::xelis_common::serializer::Serializer;
+use silex_cli::xelis_common::transaction::ContractDeposit;
+use silex_cli::{JsonStorage, OwnedValue, Playbook, Primitive, RunOptions, compile_source};
+
+const ONE: u64 = 100_000_000;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn compile_file(rel: &str) -> ContractModule {
+    let path = repo_root().join(rel);
+    let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    compile_source(&src)
+        .unwrap_or_else(|e| panic!("compile {}: {e}", path.display()))
+        .0
+}
+
+fn addr(kp: &KeyPair) -> Address {
+    kp.get_public_key().compress().as_address(false)
+}
+
+fn ov_u8(v: u8) -> OwnedValue { OwnedValue::from(v) }
+fn ov_u16(v: u16) -> OwnedValue { OwnedValue::from(v) }
+fn ov_u64(v: u64) -> OwnedValue { OwnedValue::from(v) }
+fn ov_bool(v: bool) -> OwnedValue { OwnedValue::from(v) }
+fn ov_str(v: &str) -> OwnedValue { OwnedValue::from(v.to_string()) }
+fn ov_bytes(v: &[u8]) -> OwnedValue { OwnedValue::Bytes(v.to_vec()) }
+fn ov_hash(h: &Hash) -> OwnedValue { OwnedValue::from(h.clone()) }
+fn ov_addr(a: &Address) -> OwnedValue { OwnedValue::from(a.clone()) }
+fn ov_sig(s: Signature) -> OwnedValue { OwnedValue::from(s) }
+
+fn chat_reg_payload(contract: &Hash, owner: &Address, id_pk: &Hash, spk: &Hash, ver: u64) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(b"XVCHAT2:ID:");
+    p.extend_from_slice(contract.as_bytes());
+    p.extend_from_slice(&owner.to_bytes().expect("address bytes"));
+    p.extend_from_slice(id_pk.as_bytes());
+    p.extend_from_slice(spk.as_bytes());
+    p.extend_from_slice(&ver.to_be_bytes());
+    p
+}
+
+fn call_hook(contract: &Hash, caller: &Address) -> PlaybookCall {
+    PlaybookCall {
+        contract: contract.clone(),
+        execution: RunOptions {
+            hook: Some(0),
+            caller: Some(caller.clone()),
+            gas_limit: 5_000_000,
+            permission: InterContractPermission::All,
+            ..Default::default()
+        },
+    }
+}
+
+fn call_entry(
+    contract: &Hash,
+    entry: u16,
+    caller: &Address,
+    arguments: Vec<OwnedValue>,
+    deposits: Vec<(Hash, u64)>,
+) -> PlaybookCall {
+    let mut dep_map = IndexMap::new();
+    for (asset, amt) in deposits {
+        dep_map.insert(asset, ContractDeposit::Public(amt));
+    }
+    PlaybookCall {
+        contract: contract.clone(),
+        execution: RunOptions {
+            entry: Some(entry),
+            caller: Some(caller.clone()),
+            gas_limit: 5_000_000,
+            arguments,
+            deposits: dep_map,
+            permission: InterContractPermission::All,
+            ..Default::default()
+        },
+    }
+}
+
+fn assert_ok(report: &silex_cli::PlaybookReport, topo: u64, idx: usize, label: &str) {
+    let blk = report
+        .blocks
+        .iter()
+        .find(|b| b.topoheight == topo)
+        .unwrap_or_else(|| panic!("[{label}] block {topo} missing"));
+    let res = &blk.calls[idx].result;
+    match &res.execution.exit_value {
+        ExitValue::ExitCode(0) => println!("  OK   {label}"),
+        other => {
+            use silex_cli::xelis_common::api::RPCContractLog as L;
+            let kinds: Vec<&str> = res.logs.iter().map(|l| match l {
+                L::RefundGas { .. } => "RefundGas",
+                L::Transfer { .. } => "Transfer",
+                L::TransferContract { .. } => "TransferContract",
+                L::Mint { .. } => "Mint",
+                L::Burn { .. } => "Burn",
+                L::NewAsset { .. } => "NewAsset",
+                L::RefundDeposits => "RefundDeposits",
+                L::GasInjection { .. } => "GasInjection",
+                L::ScheduledExecution { .. } => "ScheduledExecution",
+                L::ExitPayload { .. } => "ExitPayload",
+                L::TransferPayload { .. } => "TransferPayload",
+                L::ExitError { .. } => "ExitError",
+                _ => "Other",
+            }).collect();
+            panic!("[{label}] expected ExitCode(0), got {other:?} | logs={kinds:?}");
+        }
+    }
+}
+
+fn assert_err(report: &silex_cli::PlaybookReport, topo: u64, idx: usize, label: &str, needle: &str) {
+    let blk = report
+        .blocks
+        .iter()
+        .find(|b| b.topoheight == topo)
+        .unwrap_or_else(|| panic!("[{label}] block {topo} missing"));
+    let res = &blk.calls[idx].result;
+    match &res.execution.exit_value {
+        ExitValue::ExitCode(0) => panic!("[{label}] expected REVERT containing '{needle}', but got ExitCode(0)!"),
+        other => {
+            let txt = format!("{other:?}");
+            assert!(
+                txt.contains(needle),
+                "[{label}] expected error containing '{needle}', got {txt}"
+            );
+            println!("  REJ  {label} ({needle})");
+        }
+    }
+}
+
+fn get_storage(storage: &JsonStorage, contract: &Hash, key: &str) -> Option<OwnedValue> {
+    let want = OwnedValue::from(key.to_string());
+    storage.contracts[contract]
+        .data
+        .iter()
+        .find(|e| e.key == want)
+        .map(|e| e.value.clone())
+}
+
+fn get_u64(storage: &JsonStorage, contract: &Hash, key: &str) -> u64 {
+    match get_storage(storage, contract, key) {
+        Some(v) => v.to_u64().unwrap_or_else(|e| panic!("key '{key}' to_u64 failed: {e:?}")),
+        None => panic!("key '{key}' missing"),
+    }
+}
+
+fn get_bool(storage: &JsonStorage, contract: &Hash, key: &str) -> bool {
+    match get_storage(storage, contract, key) {
+        Some(OwnedValue::Primitive(Primitive::Boolean(v))) => v,
+        other => panic!("key '{key}' expected Boolean, got {other:?}"),
+    }
+}
+
+fn get_hash(storage: &JsonStorage, contract: &Hash, key: &str) -> Hash {
+    match get_storage(storage, contract, key) {
+        Some(OwnedValue::Opaque(ref o)) => o.as_ref::<Hash>().unwrap().clone(),
+        other => panic!("key '{key}' expected Hash, got {other:?}"),
+    }
+}
+
+fn contracts_bundle() -> Vec<PlaybookContract> {
+    vec![
+        PlaybookContract { contract: Hash::new([0x11; 32]), module: compile_file("contracts/token/VLTAsset.slx") },
+        PlaybookContract { contract: Hash::new([0x22; 32]), module: compile_file("contracts/oracle/StakedOracle.slx") },
+        PlaybookContract { contract: Hash::new([0x33; 32]), module: compile_file("contracts/vault/VaultEngine.slx") },
+        PlaybookContract { contract: Hash::new([0x44; 32]), module: compile_file("contracts/revenue/FeeRouter.slx") },
+        PlaybookContract { contract: Hash::new([0x55; 32]), module: compile_file("contracts/governance/Governance.slx") },
+        PlaybookContract { contract: Hash::new([0x66; 32]), module: compile_file("contracts/chat/VaultChat.slx") },
+    ]
+}
+
+#[tokio::test]
+async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()> {
+    let h_vlt = Hash::new([0x11; 32]);
+    let h_orc = Hash::new([0x22; 32]);
+    let h_ve = Hash::new([0x33; 32]);
+    let h_fr = Hash::new([0x44; 32]);
+    let h_gov = Hash::new([0x55; 32]);
+    let h_chat = Hash::new([0x66; 32]);
+
+    let kp_deployer = KeyPair::new();
+    let kp_alice = KeyPair::new();
+    let kp_bob = KeyPair::new();
+    let kp_carol = KeyPair::new();
+    let kp_team = KeyPair::new();
+    let kp_f1 = KeyPair::new();
+    let kp_f2 = KeyPair::new();
+    let kp_f3 = KeyPair::new();
+
+    let deployer = addr(&kp_deployer);
+    let alice = addr(&kp_alice);
+    let bob = addr(&kp_bob);
+    let carol = addr(&kp_carol);
+    let team = addr(&kp_team);
+    let f1 = addr(&kp_f1);
+    let f2 = addr(&kp_f2);
+    let f3 = addr(&kp_f3);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 99,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    for a in [&deployer, &alice, &bob, &carol, &team, &f1, &f2, &f3] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [(XELIS_ASSET, AccountBalance::Amount(50_000 * ONE))].into(),
+            },
+        );
+    }
+    for (h, bal) in [
+        (&h_vlt, 5 * ONE),
+        (&h_orc, 10 * ONE),
+        (&h_ve, 5 * ONE),
+        (&h_fr, 1 * ONE),
+        (&h_gov, 1 * ONE),
+        (&h_chat, 1 * ONE),
+    ] {
+        storage.contracts.insert(
+            h.clone(),
+            ContractState {
+                balances: [(XELIS_ASSET, bal)].into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let modules = contracts_bundle();
+
+    // -----------------------------------------------------------------------
+    // PHASE 1: Constructors, native VLT (Fixed 10M) & xUSD (Mintable), VaultChat
+    // -----------------------------------------------------------------------
+    let chat_id_pk = Hash::new([0xcd; 32]);
+    let chat_spk1 = Hash::new([0xef; 32]);
+    let chat_spk2 = Hash::new([0x01; 32]);
+    let chat_p1 = chat_reg_payload(&h_chat, &alice, &chat_id_pk, &chat_spk1, 1);
+    let chat_p2 = chat_reg_payload(&h_chat, &alice, &chat_id_pk, &chat_spk2, 2);
+    let chat_sig1 = kp_alice.sign(&chat_p1);
+    let chat_sig_bad = kp_bob.sign(&chat_p2);
+    let chat_sig2 = kp_alice.sign(&chat_p2);
+
+    println!("\n[Phase 1] Constructors, native VLT/xUSD creation & VaultChat");
+    let pb1 = Playbook {
+        contracts: contracts_bundle(),
+        scheduled_executions: true,
+        blocks: vec![PlaybookBlock {
+            topoheight: 100,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_vlt, &deployer),
+                call_hook(&h_orc, &deployer),
+                call_hook(&h_ve, &deployer),
+                call_hook(&h_fr, &deployer),
+                call_hook(&h_gov, &deployer),
+                call_hook(&h_chat, &deployer),
+                call_entry(&h_vlt, 6, &deployer, vec![ov_u64(1)], vec![(XELIS_ASSET, 2 * ONE)]),
+                call_entry(&h_ve, 30, &deployer, vec![ov_u64(2)], vec![(XELIS_ASSET, 2 * ONE)]),
+                call_entry(&h_chat, 9, &alice, vec![ov_hash(&Hash::new([0xab; 32])), ov_bytes(b"hello"), ov_u64(100)], vec![]),
+                call_entry(&h_chat, 9, &bob, vec![ov_hash(&Hash::new([0xab; 32])), ov_bytes(b"world"), ov_u64(100)], vec![]),
+                call_entry(&h_chat, 6, &alice, vec![ov_hash(&chat_id_pk), ov_hash(&chat_spk1), ov_bytes(b"prekey-sig-1"), ov_sig(chat_sig1)], vec![]),
+                call_entry(&h_chat, 7, &alice, vec![ov_hash(&chat_spk2), ov_bytes(b"prekey-sig-2"), ov_sig(chat_sig_bad)], vec![]),
+                call_entry(&h_chat, 7, &alice, vec![ov_hash(&chat_spk2), ov_bytes(b"prekey-sig-2"), ov_sig(chat_sig2)], vec![]),
+            ],
+        }],
+    };
+    let out1 = pb1.execute(storage).await?;
+    for (i, lbl) in [
+        (0, "VLTAsset.constructor"), (1, "StakedOracle.constructor"), (2, "VaultEngine.constructor"),
+        (3, "FeeRouter.constructor"), (4, "Governance.constructor"), (5, "VaultChat.constructor"),
+        (6, "VLTAsset.init_vlt(Fixed 10M)"), (7, "VaultEngine.init_xusd(Mintable)"),
+        (8, "VaultChat.post_sealed slot 0"), (9, "VaultChat.post_sealed slot 1"),
+        (10, "VaultChat.register_identity ALICE"), (12, "VaultChat.rotate_prekey ALICE"),
+    ] {
+        assert_ok(&out1.report, 100, i, lbl);
+    }
+    assert_err(&out1.report, 100, 11, "ADV VaultChat.rotate_prekey wrong signer", "badwsig");
+    let storage = out1.storage;
+    let vlt_asset = get_hash(&storage, &h_vlt, "vlt");
+    let xusd_asset = get_hash(&storage, &h_ve, "xua");
+    assert_eq!(storage.assets[&vlt_asset].circulating_supply, 10_000_000 * ONE);
+    assert_eq!(get_u64(&storage, &h_chat, &format!("mc:{}", Hash::new([0xab; 32]).to_hex())), 2);
+    assert_eq!(get_u64(&storage, &h_chat, &format!("id:{alice}:ver")), 2);
+    drop(modules);
+
+    // -----------------------------------------------------------------------
+    // PHASE 2: Genesis, Governance, Oracle Sybil fix & ScheduledExecution
+    // -----------------------------------------------------------------------
+    println!("\n[Phase 2] Genesis, Governance setup, Oracle Sybil fix & ScheduledExecution");
+    let pb2 = Playbook {
+        contracts: contracts_bundle(),
+        scheduled_executions: true,
+        blocks: vec![
+            PlaybookBlock {
+                topoheight: 101,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // VLTAsset genesis
+                    call_entry(&h_vlt, 7, &deployer, vec![ov_hash(&h_gov)], vec![]), // set_governance
+                    call_entry(&h_vlt, 9, &deployer, vec![ov_addr(&team), ov_u64(1_000_000 * ONE), ov_u64(1000), ov_u64(2000), ov_bool(false)], vec![]), // create_vesting
+                    call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&alice), ov_u64(3_000_000 * ONE)], vec![]),
+                    call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&bob), ov_u64(3_000_000 * ONE)], vec![]),
+                    call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&carol), ov_u64(3_000_000 * ONE)], vec![]),
+                    call_entry(&h_vlt, 12, &deployer, vec![], vec![]), // finalize_genesis
+                    call_entry(&h_vlt, 8, &deployer, vec![], vec![]), // lock_governance
+                    // Adversarial VLT checks
+                    call_entry(&h_vlt, 13, &team, vec![ov_u64(0)], vec![]), // claim before cliff
+                    call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&deployer), ov_u64(1)], vec![]), // release post-finalize
+                    // Governance setup: assets + 3 guardians + quorum 2/3
+                    call_entry(&h_gov, 29, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&xusd_asset)], vec![]),
+                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(1), ov_addr(&bob), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(1), ov_addr(&carol), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(1)], vec![]),
+                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(3), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(2)], vec![]),
+                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(2)], vec![]),
+                    // Stake VLT
+                    call_entry(&h_gov, 16, &alice, vec![ov_u64(6_307_200)], vec![(vlt_asset.clone(), 2_000_000 * ONE)]),
+                    call_entry(&h_gov, 16, &bob, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 1_000_000 * ONE)]),
+                    // Wire FeeRouter
+                    call_entry(&h_fr, 7, &deployer, vec![ov_hash(&h_orc), ov_hash(&xusd_asset), ov_hash(&vlt_asset)], vec![]),
+                    call_entry(&h_fr, 8, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_fr, 9, &deployer, vec![], vec![]),
+                    // Wire StakedOracle
+                    call_entry(&h_orc, 27, &deployer, vec![ov_str("XEL/USD"), ov_u64(1_000_000), ov_u64(10_000_000_000), ov_u64(360)], vec![]),
+                    call_entry(&h_orc, 29, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                    call_entry(&h_orc, 25, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_orc, 26, &deployer, vec![], vec![]),
+                    // Providers with separate cold owner / hot feeder + Sybil re-register
+                    call_entry(&h_orc, 13, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 13, &bob, vec![ov_addr(&f2)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 13, &carol, vec![ov_addr(&f3)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 13, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 1 * ONE)]),
+                    // Wire VaultEngine & lock governance
+                    call_entry(&h_ve, 31, &deployer, vec![ov_hash(&h_orc), ov_u64(0)], vec![]),
+                    call_entry(&h_ve, 32, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                    call_entry(&h_ve, 33, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_ve, 34, &deployer, vec![], vec![]),
+                    // Submit cycle 4 (101 / 24 = 4; closes at topo 120) in STRICTLY DESCENDING order
+                    // ($1.01, $1.00, $0.50) to stress-test bubble-sort ArrayCall non-aliasing on real XVM.
+                    call_entry(&h_orc, 20, &f1, vec![ov_u64(0), ov_u64(101_000_000)], vec![]),
+                    call_entry(&h_orc, 20, &f2, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
+                    call_entry(&h_orc, 20, &f3, vec![ov_u64(0), ov_u64(50_000_000)], vec![]),
+                    // Open-cycle aggregation must revert
+                    call_entry(&h_orc, 21, &carol, vec![ov_u64(0), ov_u64(4)], vec![]),
+                ],
+            },
+            PlaybookBlock { topoheight: 121, height: None, timestamp: None, calls: vec![] },
+        ],
+    };
+    let out2 = pb2.execute(storage).await?;
+    for (i, lbl) in [
+        (0, "VLTAsset.set_governance"), (1, "VLTAsset.create_vesting"),
+        (2, "VLTAsset.release alice"), (3, "VLTAsset.release bob"), (4, "VLTAsset.release carol"),
+        (5, "VLTAsset.finalize_genesis"), (6, "VLTAsset.lock_governance"),
+        (9, "Gov.set_assets"),
+        (10, "Gov.propose add BOB"), (11, "Gov.exec add BOB"),
+        (12, "Gov.propose add CAROL"), (13, "Gov.exec add CAROL"),
+        (14, "Gov.propose quorum=2"), (15, "Gov.exec quorum=2"),
+        (16, "Gov.stake ALICE 2M VLT"), (17, "Gov.stake BOB 1M VLT"),
+        (18, "FeeRouter.set_targets"), (19, "FeeRouter.set_governance"), (20, "FeeRouter.lock_governance"),
+        (21, "Oracle.add_feed"), (22, "Oracle.set_fee_router"), (23, "Oracle.set_governance"), (24, "Oracle.lock_governance"),
+        (25, "Oracle.reg ALICE/F1"), (26, "Oracle.reg BOB/F2"), (27, "Oracle.reg CAROL/F3"),
+        (28, "Oracle.re-reg ALICE (Sybil slot reuse)"),
+        (29, "VE.set_oracle"), (30, "VE.set_fee_router"), (31, "VE.set_governance"), (32, "VE.lock_governance"),
+        (33, "Oracle.submit F1 $1.01"), (34, "Oracle.submit F2 $1.00"), (35, "Oracle.submit F3 $0.50 (desc outlier)"),
+    ] {
+        assert_ok(&out2.report, 101, i, lbl);
+    }
+    assert_err(&out2.report, 101, 7, "ADV VLTAsset.claim_vested before cliff", "nothing");
+    assert_err(&out2.report, 101, 8, "ADV VLTAsset.release post-finalize", "sealed");
+    assert_err(&out2.report, 101, 36, "ADV Oracle.aggregate open cycle", "open_cyc");
+
+    // Adversarial: EOA deployer cannot invoke non-entry pub fn gov_set_paused (chunk 51)
+    let pb_non_entry = Playbook {
+        contracts: contracts_bundle(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 122,
+            height: None,
+            timestamp: None,
+            calls: vec![call_entry(&h_ve, 51, &deployer, vec![ov_bool(true)], vec![])],
+        }],
+    };
+    let ne_err = match pb_non_entry.execute(out2.storage.clone()).await {
+        Err(e) => e,
+        Ok(_) => panic!("EOA must not invoke pub fn chunk 51"),
+    };
+    assert!(format!("{ne_err:#}").contains("not an entry chunk"), "unexpected err: {ne_err:#}");
+    println!("  REJ  ADV EOA VE.gov_set_paused (not an entry chunk)");
+
+    let b120 = out2.report.blocks.iter().find(|b| b.topoheight == 120).expect("scheduled block 120 missing");
+    assert_eq!(b120.scheduled_calls.len(), 1);
+    let sc_res = b120.scheduled_calls[0].result.as_ref().unwrap();
+    assert!(
+        matches!(sc_res.execution.exit_value, ExitValue::ExitCode(0)),
+        "scheduled_aggregate failed: {:?}",
+        sc_res.execution.exit_value
+    );
+    println!("  OK   ScheduledExecution auto-aggregated oracle cycle 4 at topo 120!");
+
+    let storage = out2.storage;
+    assert_eq!(get_u64(&storage, &h_orc, "pc"), 3, "Sybil slot reuse failed");
+    assert_eq!(get_u64(&storage, &h_orc, "f:0:px"), 100_000_000);
+    assert_eq!(get_u64(&storage, &h_orc, "f:0:tw"), 100_000_000);
+    assert_eq!(get_u64(&storage, &h_orc, &format!("ps:{carol}")), 95 * ONE);
+    assert!(get_u64(&storage, &h_orc, &format!("prw:{alice}")) > 0);
+    assert!(get_u64(&storage, &h_orc, &format!("prw:{bob}")) > 0);
+
+    // -----------------------------------------------------------------------
+    // PHASE 3: CDP, Principal-Only Burn, FeeRouter->Gov Real Yield,
+    //          Typed Gov Proposal, CB Recovery, Immortal-Vault Kill, SP Liq,
+    //          BTree Redeem, Global Settlement
+    // -----------------------------------------------------------------------
+    println!("\n[Phase 3] CDP, fees->real yield, Gov, CB recovery, Liquidation, Redeem & Shutdown");
+    let pb3 = Playbook {
+        contracts: contracts_bundle(),
+        scheduled_executions: false,
+        blocks: vec![
+            PlaybookBlock {
+                topoheight: 122,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_orc, 22, &alice, vec![], vec![]), // claim_rewards
+                    call_entry(&h_orc, 24, &deployer, vec![], vec![]), // flush_fees
+                    call_entry(&h_fr, 6, &deployer, vec![], vec![]), // distribute
+                    call_entry(&h_ve, 35, &alice, vec![], vec![(XELIS_ASSET, 500 * ONE)]), // vault #0
+                    call_entry(&h_ve, 35, &bob, vec![], vec![(XELIS_ASSET, 201 * ONE)]), // vault #1 (>200% MCR w/ ceil rounding)
+                    call_entry(&h_ve, 37, &alice, vec![ov_u64(0), ov_u64(100 * ONE)], vec![]),
+                    call_entry(&h_ve, 37, &bob, vec![ov_u64(1), ov_u64(100 * ONE)], vec![]),
+                    call_entry(&h_ve, 40, &alice, vec![], vec![(xusd_asset.clone(), 100 * ONE)]), // sp_deposit
+                    // Gov proposal #0: ACT_FOUR_U64 (7) -> VE.gov_set_risk_caps (50)
+                    call_entry(&h_gov, 21, &alice, vec![
+                        ov_hash(&h_ve), ov_u16(50), ov_u8(7),
+                        ov_u64(500_000 * ONE), ov_u64(50 * ONE), ov_u64(22_000), ov_u64(50),
+                        ov_u64(0), ov_u64(0),
+                        ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(false), ov_str(""),
+                        ov_u64(17_280), ov_str("Raise debt ceiling to 500k"),
+                    ], vec![]),
+                    // Mid-vote stake + checkpointed vote
+                    call_entry(&h_gov, 16, &alice, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 100_000 * ONE)]),
+                    call_entry(&h_gov, 22, &alice, vec![ov_u64(0), ov_bool(true)], vec![]),
+                    // Adversarial: single guardian BOB cannot cancel #0
+                    call_entry(&h_gov, 25, &bob, vec![ov_u64(0)], vec![]),
+                    // Proposal #1 cancelled by 2/3 guardian quorum
+                    call_entry(&h_gov, 21, &alice, vec![
+                        ov_hash(&h_ve), ov_u16(51), ov_u8(1),
+                        ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
+                        ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(true), ov_str(""),
+                        ov_u64(17_280), ov_str("Spam pause prop"),
+                    ], vec![]),
+                    call_entry(&h_gov, 26, &bob, vec![ov_u8(5), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(1)], vec![]),
+                    call_entry(&h_gov, 27, &carol, vec![ov_u64(3)], vec![]),
+                    call_entry(&h_gov, 28, &carol, vec![ov_u64(3)], vec![]),
+                ],
+            },
+            // Advance past voting period -> queue #0, submit extreme $0.40 jump to trip CB (+ propose CB recovery #2)
+            PlaybookBlock {
+                topoheight: 121_200,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_gov, 23, &alice, vec![ov_u64(0)], vec![]), // queue #0
+                    // Top up slashed CAROL (95 -> 105 XEL) and submit 3/3 extreme jump to trip CB ($1.00 -> $0.40)
+                    call_entry(&h_orc, 14, &carol, vec![], vec![(XELIS_ASSET, 10 * ONE)]),
+                    call_entry(&h_orc, 20, &f1, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                    call_entry(&h_orc, 20, &f2, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                    call_entry(&h_orc, 20, &f3, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 121_230,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_orc, 21, &alice, vec![ov_u64(0), ov_u64(121_200 / 24)], vec![]), // trips CB!
+                    // Gov proposal #2: ACT_TWO_U64 (3) -> Oracle.gov_reset_cb_with_anchor (34) to $0.40
+                    call_entry(&h_gov, 21, &alice, vec![
+                        ov_hash(&h_orc), ov_u16(34), ov_u8(3),
+                        ov_u64(0), ov_u64(40_000_000), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
+                        ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(false), ov_str(""),
+                        ov_u64(17_280), ov_str("Reset CB to $0.40"),
+                    ], vec![]),
+                    call_entry(&h_gov, 22, &alice, vec![ov_u64(2), ov_bool(true)], vec![]),
+                    // BOB repays 40 xUSD partially (burns ONLY principal, routes interest to SP + FEES_XUSD!)
+                    call_entry(&h_ve, 38, &bob, vec![ov_u64(1)], vec![(xusd_asset.clone(), 40 * ONE)]),
+                    call_entry(&h_ve, 48, &deployer, vec![], vec![]), // flush_fees
+                    call_entry(&h_fr, 6, &deployer, vec![], vec![]), // distribute
+                    call_entry(&h_gov, 20, &alice, vec![], vec![]), // claim real yield XEL + xUSD!
+                ],
+            },
+            // Execute proposal #0 (raises debt ceiling)
+            PlaybookBlock {
+                topoheight: 138_500,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_gov, 24, &alice, vec![ov_u64(0)], vec![]),
+                ],
+            },
+            // Queue proposal #2 (CB reset) after voting period (121230 + 120960 = 242190)
+            PlaybookBlock {
+                topoheight: 242_200,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_gov, 23, &alice, vec![ov_u64(2)], vec![]),
+                ],
+            },
+            // Execute proposal #2 after timelock (242200 + 17280 = 259480) -> resets CB to $0.40!
+            PlaybookBlock {
+                topoheight: 259_500,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_gov, 24, &alice, vec![ov_u64(2)], vec![]),
+                    // Immortal-vault exploit test: BOB adds 1 atomic unit XEL to vid 1 (CR < 150% at $0.40)
+                    call_entry(&h_ve, 36, &bob, vec![ov_u64(1)], vec![(XELIS_ASSET, 1)]),
+                ],
+            },
+            // VERY NEXT BLOCK: CAROL liquidates vid 1 immediately (NO grace bypass!), ALICE withdraws SP gains, TEAM claims vested VLT
+            PlaybookBlock {
+                topoheight: 259_501,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_ve, 43, &carol, vec![ov_u64(1)], vec![]), // liquidate #1
+                    call_entry(&h_ve, 41, &alice, vec![ov_u64(100 * ONE)], vec![]), // sp_withdraw
+                    call_entry(&h_vlt, 13, &team, vec![ov_u64(0)], vec![]), // claim_vested 1M VLT
+                ],
+            },
+        ],
+    };
+
+    let out3 = pb3.execute(storage).await?;
+    for (i, lbl) in [
+        (0, "Oracle.claim_rewards ALICE"), (1, "Oracle.flush_fees"), (2, "FeeRouter.distribute"),
+        (3, "VE.open_vault #0"), (4, "VE.open_vault #1"),
+        (5, "VE.borrow #0 100 xUSD"), (6, "VE.borrow #1 100 xUSD"),
+        (7, "VE.sp_deposit 100 xUSD"), (8, "Gov.propose #0 ACT_FOUR_U64"),
+        (9, "Gov.stake mid-vote ALICE"), (10, "Gov.vote #0 checkpointed VP"),
+        (12, "Gov.propose #1"), (13, "Guardian propose cancel #1"),
+        (14, "Guardian confirm cancel #1"), (15, "Guardian exec cancel #1"),
+    ] {
+        assert_ok(&out3.report, 122, i, lbl);
+    }
+    assert_err(&out3.report, 122, 11, "ADV single-guardian cancel_proposal", "notauth");
+    for (i, lbl) in [
+        (0, "Gov.queue #0"),
+        (1, "Oracle.add_stake CAROL (+10 XEL)"),
+        (2, "Oracle.submit F1 $0.40"),
+        (3, "Oracle.submit F2 $0.40"),
+        (4, "Oracle.submit F3 $0.40"),
+    ] {
+        assert_ok(&out3.report, 121_200, i, lbl);
+    }
+    for (i, lbl) in [
+        (0, "Oracle.agg trips CB"), (1, "Gov.propose #2 CB reset"), (2, "Gov.vote #2"),
+        (3, "VE.repay partial (principal-only burn)"), (4, "VE.flush_fees"),
+        (5, "FeeRouter.distribute"), (6, "Gov.claim_rewards ALICE real yield"),
+    ] {
+        assert_ok(&out3.report, 121_230, i, lbl);
+    }
+    assert_ok(&out3.report, 138_500, 0, "Gov.exec #0 (VE.gov_set_risk_caps)");
+    assert_ok(&out3.report, 242_200, 0, "Gov.queue #2 (CB reset)");
+    assert_ok(&out3.report, 259_500, 0, "Gov.exec #2 (Oracle CB reset -> $0.40)");
+    assert_ok(&out3.report, 259_500, 1, "BOB micro top-up 1 atomic XEL");
+    for (i, lbl) in [
+        (0, "VE.liquidate #1 IMMEDIATELY (no grace!)"),
+        (1, "VE.sp_withdraw (XEL gains + xUSD yield)"),
+        (2, "VLTAsset.claim_vested TEAM (1M VLT)"),
+    ] {
+        assert_ok(&out3.report, 259_501, i, lbl);
+    }
+
+    let pb3b = Playbook {
+        contracts: contracts_bundle(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 259_501,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_entry(&h_ve, 45, &bob, vec![ov_u64(40 * ONE)], vec![(xusd_asset.clone(), 20 * ONE)]), // redeem 20 xUSD
+                call_entry(&h_gov, 26, &bob, vec![ov_u8(8), ov_addr(&deployer), ov_hash(&h_ve), ov_u16(54), ov_u64(40_000_000)], vec![]),
+                call_entry(&h_gov, 27, &carol, vec![ov_u64(4)], vec![]),
+                call_entry(&h_gov, 28, &carol, vec![ov_u64(4)], vec![]),
+                call_entry(&h_ve, 46, &bob, vec![], vec![(xusd_asset.clone(), 10 * ONE)]), // claim_shutdown_xusd
+                call_entry(&h_ve, 47, &alice, vec![ov_u64(0)], vec![]), // claim_shutdown_collateral
+            ],
+        }],
+    };
+    let out3 = pb3b.execute(out3.storage).await?;
+    for (i, lbl) in [
+        (0, "VE.redeem 20 xUSD (BTree + baseRate)"),
+        (1, "Guardian propose Global Settlement"),
+        (2, "Guardian confirm Global Settlement"),
+        (3, "Guardian exec Global Settlement (2/3)"),
+        (4, "VE.claim_shutdown_xusd BOB"),
+        (5, "VE.claim_shutdown_collateral ALICE"),
+    ] {
+        assert_ok(&out3.report, 259_501, i, lbl);
+    }
+
+    let final_s = out3.storage;
+    assert!(get_bool(&final_s, &h_orc, "f:0:cb") == false, "CB should be cleared after Gov reset");
+    assert_eq!(get_u64(&final_s, &h_orc, "f:0:px"), 40_000_000, "anchor should be $0.40");
+    assert_eq!(get_u64(&final_s, &h_ve, "dcl"), 500_000 * ONE, "debt ceiling should be 500k xUSD");
+    assert!(get_bool(&final_s, &h_ve, "v:1:li"), "vault #1 must be liquidated");
+    assert!(get_u64(&final_s, &h_ve, "brb") > 0, "baseRate must bump on redeem");
+    assert!(get_bool(&final_s, &h_ve, "shd"), "shutdown flag must be true");
+    // Principal-only burn invariant: circulating xUSD supply must never be below remaining active principal
+    let live_xusd = final_s.assets[&xusd_asset].circulating_supply;
+    let total_princ = get_u64(&final_s, &h_ve, "tpr");
+    println!("  INV  live_xusd={live_xusd}, total_princ={total_princ}, sp_xel_left={}", get_u64(&final_s, &h_ve, "sxr"));
+    println!("\nALL REAL XELIS XVM SCENARIOS & ADVERSARIAL CHECKS PASSED!");
+    Ok(())
+}

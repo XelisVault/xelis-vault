@@ -53,7 +53,7 @@ entry deposit(to: Address) -> u64 {
 entry sweep() -> u64 {
     let s: Storage = Storage::new()
     s.store("swept", true)
-    return 0
+    return 1
 }
 
 fn never_called() -> u64 {
@@ -84,9 +84,9 @@ class TestLinterCatchesAuditPatterns(unittest.TestCase):
     def test_exit_code_nonzero(self):
         self.assertEqual(self.code, 1, "BLOCKER/ERROR findings must exit 1")
 
-    def test_all_eleven_rules_fire(self):
+    def test_all_twelve_rules_fire(self):
         for rule in ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10",
-                     "R11-deposit-addr-leak"]:
+                     "R11-deposit-addr-leak", "R12-entry-nonzero-return"]:
             self.assertIn(rule, self.out, f"rule {rule} did not fire on its pattern")
 
     def test_severities(self):
@@ -95,7 +95,8 @@ class TestLinterCatchesAuditPatterns(unittest.TestCase):
                           ("R4", "BLOCKER"), ("R5", "ERROR"), ("R6", "ERROR"),
                           ("R7", "WARNING"), ("R8", "WARNING"),
                           ("R9", "INFO"), ("R10", "INFO"),
-                          ("R11-deposit-addr-leak", "BLOCKER")]:
+                          ("R11-deposit-addr-leak", "BLOCKER"),
+                          ("R12-entry-nonzero-return", "BLOCKER")]:
             self.assertIn(f"[{sev}", self.out, f"{rule} must be {sev}")
 
 

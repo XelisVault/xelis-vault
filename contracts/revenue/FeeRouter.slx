@@ -1,0 +1,432 @@
+// ============================================================================
+// FeeRouter v1.0.0 — XelisVault Protocol
+// ============================================================================
+// Unified protocol revenue collector & 4-way splitter for XEL and xUSD inflows
+// from VaultEngine, StakedOracle, LaunchDEX, VaultLaunch, and future modules.
+//
+// DEFAULT SPLIT (sums strictly to 10,000 bps):
+//   * 45% (4500 bps) -> VLT Stakers (forwarded to Governance for real yield)
+//   * 25% (2500 bps) -> Surplus Buffer (bad-debt defense / DAO buyback-burn)
+//   * 15% (1500 bps) -> Oracle Rewards (forwarded to StakedOracle in XEL)
+//   * 15% (1500 bps) -> Treasury / Ops (spendable ONLY via DAO timelock)
+//
+// For xUSD inflows (oracle rewards are XEL-only), split proportionally across
+// Stakers / Buffer / Treasury with exact remainder accounting (zero dust loss).
+//
+// SECURITY INVARIANTS:
+//   * ZERO single-EOA claim switch. Once locked, all `gov_*` actions strictly
+//     require `get_contract_caller() == GOV_KEY`.
+//   * Every `entry` strictly returns 0 and emits fire_rpc_event.
+//   * All transfers are checked (`require(ok, "txfail")`).
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor         1   only_gov            2   only_bootstrap
+//    3   checked_add         4   do_distribute       5   deposit_fees
+//    6   distribute          7   set_targets         8   set_governance
+//    9   lock_governance     10  gov_set_splits      11  gov_spend_treasury
+//    12  gov_deploy_buffer   13  gov_burn_vlt        14  gov_set_targets
+//    15  get_pots            16  get_splits          17  get_targets
+//    18  get_version
+// ============================================================================
+
+const VERSION: string = "FeeRouter v1.0.0"
+const BPS_SCALE: u128 = 10000u128
+
+const DEFAULT_STAKERS_BPS: u64 = 4500
+const DEFAULT_BUFFER_BPS: u64 = 2500
+const DEFAULT_ORACLE_BPS: u64 = 1500
+const DEFAULT_TREASURY_BPS: u64 = 1500
+
+// Storage keys
+const ADMIN_KEY: string = "adm"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
+const ORACLE_KEY: string = "orc"
+const XEL_ASSET_KEY: string = "xa"
+const XUSD_ASSET_KEY: string = "xua"
+const VLT_ASSET_KEY: string = "vlt"
+
+const SPLIT_STAKERS_KEY: string = "sst"
+const SPLIT_BUFFER_KEY: string = "sbf"
+const SPLIT_ORACLE_KEY: string = "sor"
+const SPLIT_TREASURY_KEY: string = "str"
+
+const BUF_XEL_KEY: string = "bx"
+const BUF_XUSD_KEY: string = "bu"
+const TRS_XEL_KEY: string = "tx"
+const TRS_XUSD_KEY: string = "tu"
+const PEND_STK_XEL_KEY: string = "psx"
+const PEND_STK_XUSD_KEY: string = "psu"
+const PEND_ORC_XEL_KEY: string = "pox"
+
+const TOT_DIST_XEL_KEY: string = "dx"
+const TOT_DIST_XUSD_KEY: string = "du"
+
+// RPC Events
+const EV_DISTRIBUTED: u64 = 1
+const EV_SPLITS_SET: u64 = 2
+const EV_TREASURY_SPENT: u64 = 3
+const EV_BUFFER_DEPLOYED: u64 = 4
+const EV_VLT_BURNED: u64 = 5
+const EV_GOV_SET: u64 = 6
+const EV_GOV_LOCKED: u64 = 7
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    s.store(ADMIN_KEY, deployer)
+    s.store(GOV_LOCKED_KEY, false)
+    s.store(XEL_ASSET_KEY, get_xelis_asset())
+    s.store(SPLIT_STAKERS_KEY, DEFAULT_STAKERS_BPS)
+    s.store(SPLIT_BUFFER_KEY, DEFAULT_BUFFER_BPS)
+    s.store(SPLIT_ORACLE_KEY, DEFAULT_ORACLE_BPS)
+    s.store(SPLIT_TREASURY_KEY, DEFAULT_TREASURY_BPS)
+    s.store(BUF_XEL_KEY, 0u64)
+    s.store(BUF_XUSD_KEY, 0u64)
+    s.store(TRS_XEL_KEY, 0u64)
+    s.store(TRS_XUSD_KEY, 0u64)
+    s.store(PEND_STK_XEL_KEY, 0u64)
+    s.store(PEND_STK_XUSD_KEY, 0u64)
+    s.store(PEND_ORC_XEL_KEY, 0u64)
+    s.store(TOT_DIST_XEL_KEY, 0u64)
+    s.store(TOT_DIST_XUSD_KEY, 0u64)
+    return 0
+}
+
+// 1. Governance guard (strictly get_contract_caller() == GOV_KEY once locked)
+fn only_gov() {
+    let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 2. Bootstrap-only guard (disabled forever by lock_governance)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 3. Overflow-checked u64 addition
+fn checked_add(a: u64, b: u64) -> u64 {
+    let sum: u128 = (a as u128) + (b as u128)
+    require(sum <= 18446744073709551615u128, "ovf")
+    return sum as u64
+}
+
+// 4. Split newly arrived XEL & xUSD balances and forward to Governance & StakedOracle
+fn do_distribute() -> (u64, u64) {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let s_bps: u64 = s.load(SPLIT_STAKERS_KEY).unwrap_or(DEFAULT_STAKERS_BPS)
+    let b_bps: u64 = s.load(SPLIT_BUFFER_KEY).unwrap_or(DEFAULT_BUFFER_BPS)
+    let o_bps: u64 = s.load(SPLIT_ORACLE_KEY).unwrap_or(DEFAULT_ORACLE_BPS)
+    let t_bps: u64 = s.load(SPLIT_TREASURY_KEY).unwrap_or(DEFAULT_TREASURY_BPS)
+
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
+
+    // --- XEL distribution ---
+    let bx: u64 = s.load(BUF_XEL_KEY).unwrap_or(0)
+    let tx: u64 = s.load(TRS_XEL_KEY).unwrap_or(0)
+    let psx: u64 = s.load(PEND_STK_XEL_KEY).unwrap_or(0)
+    let pox: u64 = s.load(PEND_ORC_XEL_KEY).unwrap_or(0)
+    let res_x: u64 = checked_add(checked_add(bx, tx), checked_add(psx, pox))
+    let bal_x: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let new_x: u64 = bal_x > res_x ? bal_x - res_x : 0
+
+    if new_x > 0 {
+        let sx_part: u64 = ((new_x as u128) * (s_bps as u128) / BPS_SCALE) as u64
+        let bx_part: u64 = ((new_x as u128) * (b_bps as u128) / BPS_SCALE) as u64
+        let ox_part: u64 = ((new_x as u128) * (o_bps as u128) / BPS_SCALE) as u64
+        let tx_part: u64 = new_x - sx_part - bx_part - ox_part
+        bx = checked_add(bx, bx_part)
+        tx = checked_add(tx, tx_part)
+        psx = checked_add(psx, sx_part)
+        pox = checked_add(pox, ox_part)
+        s.store(BUF_XEL_KEY, bx)
+        s.store(TRS_XEL_KEY, tx)
+        s.store(TOT_DIST_XEL_KEY, checked_add(s.load(TOT_DIST_XEL_KEY).unwrap_or(0), new_x))
+    }
+
+    let sent_sx: u64 = 0
+    if psx > 0 && gov_opt.is_some() {
+        let gov_target: Hash = gov_opt.expect("guarded")
+        sent_sx = psx
+        psx = 0
+        s.store(PEND_STK_XEL_KEY, 0u64)
+        let ok_sx: bool = transfer_contract(gov_target, sent_sx, xel)
+        require(ok_sx, "txfail")
+    } else {
+        s.store(PEND_STK_XEL_KEY, psx)
+    }
+
+    let sent_ox: u64 = 0
+    if pox > 0 && orc_opt.is_some() {
+        let orc_target: Hash = orc_opt.expect("guarded")
+        sent_ox = pox
+        pox = 0
+        s.store(PEND_ORC_XEL_KEY, 0u64)
+        let ok_ox: bool = transfer_contract(orc_target, sent_ox, xel)
+        require(ok_ox, "txfail")
+    } else {
+        s.store(PEND_ORC_XEL_KEY, pox)
+    }
+
+    // --- xUSD distribution (oracle rewards are XEL-only -> split across S/B/T) ---
+    let new_u: u64 = 0
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if xusd_opt.is_some() {
+        let xusd: Hash = xusd_opt.expect("guarded")
+        let bu: u64 = s.load(BUF_XUSD_KEY).unwrap_or(0)
+        let tu: u64 = s.load(TRS_XUSD_KEY).unwrap_or(0)
+        let psu: u64 = s.load(PEND_STK_XUSD_KEY).unwrap_or(0)
+        let res_u: u64 = checked_add(checked_add(bu, tu), psu)
+        let bal_u: u64 = get_balance_for_asset(xusd).unwrap_or(0)
+        new_u = bal_u > res_u ? bal_u - res_u : 0
+
+        if new_u > 0 {
+            let denom: u128 = (s_bps + b_bps + t_bps) as u128
+            let su_part: u64 = ((new_u as u128) * (s_bps as u128) / denom) as u64
+            let bu_part: u64 = ((new_u as u128) * (b_bps as u128) / denom) as u64
+            let tu_part: u64 = new_u - su_part - bu_part
+            bu = checked_add(bu, bu_part)
+            tu = checked_add(tu, tu_part)
+            psu = checked_add(psu, su_part)
+            s.store(BUF_XUSD_KEY, bu)
+            s.store(TRS_XUSD_KEY, tu)
+            s.store(TOT_DIST_XUSD_KEY, checked_add(s.load(TOT_DIST_XUSD_KEY).unwrap_or(0), new_u))
+        }
+
+        if psu > 0 && gov_opt.is_some() {
+            let send_su: u64 = psu
+            s.store(PEND_STK_XUSD_KEY, 0u64)
+            let ok_su: bool = transfer_contract(gov_opt.expect("guarded"), send_su, xusd)
+            require(ok_su, "txfail")
+        } else {
+            s.store(PEND_STK_XUSD_KEY, psu)
+        }
+    }
+
+    if new_x > 0 || new_u > 0 || sent_sx > 0 || sent_ox > 0 {
+        fire_rpc_event(EV_DISTRIBUTED, [new_x.to_string(10u32), new_u.to_string(10u32), sent_sx.to_string(10u32), sent_ox.to_string(10u32)])
+    }
+    return (new_x, new_u)
+}
+
+// 5. Deposit protocol revenue (XEL and/or xUSD) and distribute immediately
+entry deposit_fees() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep_x: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    let dep_u: u64 = 0
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if xusd_opt.is_some() {
+        dep_u = get_deposit_for_asset(xusd_opt.expect("guarded")).unwrap_or(0)
+    }
+    require(dep_x > 0 || dep_u > 0, "nodep")
+    let (unused_x, unused_u) = do_distribute()
+    if unused_x == 0 && unused_u == 0 { }
+    return 0
+}
+
+// 6. Permissionless trigger to split & forward any arrived XEL/xUSD fees
+entry distribute() -> u64 {
+    let (unused_x, unused_u) = do_distribute()
+    if unused_x == 0 && unused_u == 0 { }
+    return 0
+}
+
+// 7. Bootstrap target contract setup (before lock_governance)
+entry set_targets(oracle: Hash, xusd: Hash, vlt: Hash) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    if oracle != Hash::zero() { s.store(ORACLE_KEY, oracle) }
+    if xusd != Hash::zero() { s.store(XUSD_ASSET_KEY, xusd) }
+    if vlt != Hash::zero() { s.store(VLT_ASSET_KEY, vlt) }
+    return 0
+}
+
+// 8. Bootstrap governance contract hash (before lock_governance)
+entry set_governance(gov: Hash) -> u64 {
+    only_bootstrap()
+    require(gov != Hash::zero(), "badgov")
+    Storage::new().store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 9. Permanently lock governance contract (removes EOA admin override forever)
+entry lock_governance() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    s.store(GOV_LOCKED_KEY, true)
+    s.delete(ADMIN_KEY)
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    return 0
+}
+
+// 10. Governance: update bounded 4-way revenue split (ACT_FOUR_U64)
+pub fn gov_set_splits(stakers_bps: u64, buffer_bps: u64, oracle_bps: u64, treasury_bps: u64) -> u64 {
+    only_gov()
+    require(stakers_bps >= 2000 && stakers_bps <= 7000, "badstk")
+    require(buffer_bps >= 1000 && buffer_bps <= 5000, "badbuf")
+    require(oracle_bps >= 500 && oracle_bps <= 3500, "badorc")
+    require(treasury_bps <= 3000, "badtrs")
+    require(stakers_bps + buffer_bps + oracle_bps + treasury_bps == 10000, "badsum")
+    let s: Storage = Storage::new()
+    s.store(SPLIT_STAKERS_KEY, stakers_bps)
+    s.store(SPLIT_BUFFER_KEY, buffer_bps)
+    s.store(SPLIT_ORACLE_KEY, oracle_bps)
+    s.store(SPLIT_TREASURY_KEY, treasury_bps)
+    fire_rpc_event(EV_SPLITS_SET, [stakers_bps.to_string(10u32), buffer_bps.to_string(10u32), oracle_bps.to_string(10u32), treasury_bps.to_string(10u32)])
+    return 0
+}
+
+// 11. Governance: spend from Treasury pot only (ACT_ADDR_U64_BOOL)
+pub fn gov_spend_treasury(dest: Address, amount: u64, is_xusd: bool) -> u64 {
+    only_gov()
+    require(amount > 0, "badamt")
+    let s: Storage = Storage::new()
+    let asset: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    if is_xusd {
+        let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+        require(xusd_opt.is_some(), "noxusd")
+        asset = xusd_opt.expect("guarded")
+        let tu: u64 = s.load(TRS_XUSD_KEY).unwrap_or(0)
+        require(amount <= tu, "instrs")
+        s.store(TRS_XUSD_KEY, tu - amount)
+    } else {
+        let tx: u64 = s.load(TRS_XEL_KEY).unwrap_or(0)
+        require(amount <= tx, "instrs")
+        s.store(TRS_XEL_KEY, tx - amount)
+    }
+    let ok: bool = transfer(dest, amount, asset)
+    require(ok, "txfail")
+    fire_rpc_event(EV_TREASURY_SPENT, [dest.to_string(), amount.to_string(10u32), is_xusd ? "xusd" : "xel"])
+    return 0
+}
+
+// 12. Governance: deploy Surplus Buffer to a contract (ACT_HASH_U64_BOOL)
+pub fn gov_deploy_buffer(dest_contract: Hash, amount: u64, is_xusd: bool) -> u64 {
+    only_gov()
+    require(dest_contract != Hash::zero(), "baddest")
+    require(amount > 0, "badamt")
+    let s: Storage = Storage::new()
+    let asset: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    if is_xusd {
+        let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+        require(xusd_opt.is_some(), "noxusd")
+        asset = xusd_opt.expect("guarded")
+        let bu: u64 = s.load(BUF_XUSD_KEY).unwrap_or(0)
+        require(amount <= bu, "insbuf")
+        s.store(BUF_XUSD_KEY, bu - amount)
+    } else {
+        let bx: u64 = s.load(BUF_XEL_KEY).unwrap_or(0)
+        require(amount <= bx, "insbuf")
+        s.store(BUF_XEL_KEY, bx - amount)
+    }
+    let ok: bool = transfer_contract(dest_contract, amount, asset)
+    require(ok, "txfail")
+    fire_rpc_event(EV_BUFFER_DEPLOYED, [dest_contract.to_hex(), amount.to_string(10u32), is_xusd ? "xusd" : "xel"])
+    return 0
+}
+
+// 13. Governance: burn bought-back VLT held inside FeeRouter (ACT_ONE_U64)
+pub fn gov_burn_vlt(amount: u64) -> u64 {
+    only_gov()
+    require(amount > 0, "badamt")
+    let s: Storage = Storage::new()
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "novlt")
+    let vlt: Hash = vlt_opt.expect("guarded")
+    let ok: bool = burn(amount, vlt)
+    require(ok, "burnfail")
+    fire_rpc_event(EV_VLT_BURNED, [amount.to_string(10u32)])
+    return 0
+}
+
+// 14. Governance: update oracle/xUSD/VLT references
+pub fn gov_set_targets(oracle: Hash, xusd: Hash, vlt: Hash) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    if oracle != Hash::zero() { s.store(ORACLE_KEY, oracle) }
+    if xusd != Hash::zero() { s.store(XUSD_ASSET_KEY, xusd) }
+    if vlt != Hash::zero() { s.store(VLT_ASSET_KEY, vlt) }
+    return 0
+}
+
+// 15. Read all accounting pots & cumulative totals
+pub fn get_pots() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(BUF_XEL_KEY).unwrap_or(0),
+        s.load(BUF_XUSD_KEY).unwrap_or(0),
+        s.load(TRS_XEL_KEY).unwrap_or(0),
+        s.load(TRS_XUSD_KEY).unwrap_or(0),
+        s.load(PEND_STK_XEL_KEY).unwrap_or(0),
+        s.load(PEND_STK_XUSD_KEY).unwrap_or(0),
+        s.load(PEND_ORC_XEL_KEY).unwrap_or(0),
+        s.load(TOT_DIST_XEL_KEY).unwrap_or(0),
+        s.load(TOT_DIST_XUSD_KEY).unwrap_or(0)
+    )
+}
+
+// 16. Read split percentages in bps
+pub fn get_splits() -> (u64, u64, u64, u64) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(SPLIT_STAKERS_KEY).unwrap_or(DEFAULT_STAKERS_BPS),
+        s.load(SPLIT_BUFFER_KEY).unwrap_or(DEFAULT_BUFFER_BPS),
+        s.load(SPLIT_ORACLE_KEY).unwrap_or(DEFAULT_ORACLE_BPS),
+        s.load(SPLIT_TREASURY_KEY).unwrap_or(DEFAULT_TREASURY_BPS)
+    )
+}
+
+// 17. Read target configuration
+pub fn get_targets() -> (string, string, string, string, bool) {
+    let s: Storage = Storage::new()
+    let g_opt: optional<Hash> = s.load(GOV_KEY)
+    let o_opt: optional<Hash> = s.load(ORACLE_KEY)
+    let u_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    let v_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    return (
+        g_opt.is_some() ? g_opt.expect("guarded").to_hex() : "",
+        o_opt.is_some() ? o_opt.expect("guarded").to_hex() : "",
+        u_opt.is_some() ? u_opt.expect("guarded").to_hex() : "",
+        v_opt.is_some() ? v_opt.expect("guarded").to_hex() : "",
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    )
+}
+
+// 18. Version
+pub fn get_version() -> string {
+    return VERSION
+}

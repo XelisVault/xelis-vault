@@ -1,15 +1,41 @@
-# Governance v2
+# Governance v3
 
-> `contracts/governance/Governance.slx` · v2.0.0 · Internally audited, machine-checked in CI, no external audit yet.
+> `contracts/governance/Governance.slx` · v3.0.0 · Internally audited, machine-checked in CI, no external audit yet.
 
-Consolidated Governance + Timelock + Guardian Multisig in one self-contained
-contract for XELIS v1.25.0.
+Consolidated `veVLT` Staking (with real-yield XEL + xUSD fee distribution) +
+Checkpointed Voting + Typed Cross-Contract Timelock + Quorum-Gated Guardian
+Multisig for XELIS `ContractVersion::V1` (mainnet `v1.25.0` and testnet
+`v1.26.0`).
 
-## Security Properties
+## Key Fixes & Security Properties Over v2.0.0
 
-- **Vote snapshot protection** — `vote()` enforces `last_stake_t <= proposal.start_t`, blocking post-proposal flash-staking and vote-buying transfers.
-- **Lock-boosted voting power** — `1x` to `2x` boost linearly across `[MIN_LOCK_TOPOS, MAX_LOCK_TOPOS]`; unstaking stays allowed even while paused once unlocked.
-- **Bounded timelock** — proposal delays strictly within `[MIN_DELAY_TOPOS, MAX_DELAY_TOPOS]`; execution gated by quorum, approval threshold, and elapsed ETA.
-- **Quorum-gated guardian multisig** — roster changes (`add`/`remove`/`quorum`) and pauses require multisig quorum (`MIN_GUARDIANS = 3`, `MAX_GUARDIANS = 7`).
-- **Pre-stake asset configuration** — `set_vlt_asset` is guardian-only and locks permanently once `total_vp > 0`.
-- **No rug switch** — zero `execute_emergency_withdraw` entry; all transfers checked.
+- **Non-zero `entry` return rollback rule (`R12`)**: all `entry` functions return `0` and emit `fire_rpc_event`.
+- **Typed cross-contract execution**: proposals carry `action_type` (`ACT_EMPTY` through `ACT_STR_THREE_U64`) plus typed arguments (`u64`/`Hash`/`Address`/`bool`/`string`) and precheck `is_contract_callable(target, chunk_id)` before invoking `pub fn gov_*` (v2 called with empty `[]` args and could govern nothing).
+- **Checkpointed voting power**: binary-searched `(topo, vp)` checkpoints allow voters to stake additional VLT mid-vote without losing their snapshot voting right; expired locks automatically drop boost back to 1x (`min(snap, am)`).
+- **Anti-spam & anti-self-call**: `1%` proposal threshold when `total_vp >= 100`, strict rejection of `target == get_contract_hash()`.
+- **No single-guardian veto DoS**: `cancel_proposal` is proposer-only; guardian cancellations require multisig quorum (`GOP_CANCEL_PROP`).
+- **Guardian emergency ops**: quorum-gated `GOP_ADD`, `GOP_REMOVE`, `GOP_QUORUM`, `GOP_SET_PAUSE`, `GOP_CANCEL_PROP`, `GOP_PAUSE_FEED`, and super-quorum (`2/3`) `GOP_GLOBAL_SHUTDOWN`.
+- **Real-yield staking rewards**: `FeeRouter` XEL and xUSD inflows distribute O(1) across staked voting power via `(acc_xel_per_vp, acc_xusd_per_vp)` (`sync_rewards`, `claim_rewards`, `extend_lock`).
+- **Bounded timelock & no rug switch**: delays strictly in `[MIN_DELAY_TOPOS, MAX_DELAY_TOPOS]` (`[17280, 120960]`); zero `execute_emergency_withdraw`.
+
+## Chunk Table (`0..35`, CI-checked)
+
+| ID | Name | Kind |
+|---:|---|---|
+| 0 | `constructor` | hook |
+| 1–15 | guards, key helpers, checkpoint search, reward accrual helpers | private fn |
+| 16 | `stake(lock_topos)` | entry |
+| 17 | `extend_lock(lock_topos)` | entry |
+| 18 | `unstake()` | entry |
+| 19 | `sync_rewards()` | entry |
+| 20 | `claim_rewards()` | entry |
+| 21 | `propose(...)` | entry |
+| 22 | `vote(pid, support)` | entry |
+| 23 | `queue_proposal(pid)` | entry |
+| 24 | `execute_proposal(pid)` | entry |
+| 25 | `cancel_proposal(pid)` | entry |
+| 26 | `propose_guardian_op(...)` | entry |
+| 27 | `confirm_guardian_op(gid)` | entry |
+| 28 | `execute_guardian_op(gid)` | entry |
+| 29 | `set_assets(vlt, xusd)` | entry |
+| 30–35 | `get_stake`, `get_pending_rewards`, `get_proposal`, `get_guardian_info`, `get_stats`, `get_version` | read-only views |

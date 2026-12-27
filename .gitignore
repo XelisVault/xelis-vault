@@ -48,3 +48,7 @@ legacy/build/*.bin
 sdk/xvault/build/
 sdk/xvault/*.egg-info/
 dist/
+
+# Rust build artifacts
+target/
+sdk/xvm-tests/target/

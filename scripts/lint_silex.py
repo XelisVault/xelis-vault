@@ -40,6 +40,9 @@ Rules (id, severity):
                readable in plaintext invoke params at deposit time
                (PrivacyMixer V4 flaw, fixed in V5: deposits take ONLY a
                client-computed commitment hash)
+  R12 BLOCKER  entry non-zero return: XELIS XVM treats ANY non-zero u64
+               returned by an `entry` as a failed execution (RefundDeposits
+               + full state rollback). Every `entry` must `return 0`.
 
 Exit code: 0 if no BLOCKER/ERROR, 1 otherwise, 2 on tool error.
 
@@ -164,15 +167,30 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "deposits when balance < pending (releases remain open)"
     ),
     ("StakedOracle", "submit_price"): (
-        "authorized by active staked-provider membership and min_stake check "
-        "for the caller's address; bounded to [min_price, max_price] and "
-        "one submission per (feed, cycle, provider)"
+        "authorized by active staked-provider membership (or delegated hot feeder "
+        "mapped via pfo:) and min_stake check; bounded to [min_price, max_price] "
+        "and one submission per (feed, cycle, owner)"
     ),
     ("StakedOracle", "aggregate_feed"): (
-        "permissionless aggregation executor: computes the pure stake-weighted "
-        "median over active staked submissions for the cycle, trips the "
-        "circuit breaker on excess jumps, and slashes outliers across both "
-        "active and unbonding stake"
+        "permissionless closed-cycle aggregation executor: requires cycle < current_cycle, "
+        "computes pure stake-weighted median + rolling TWAP, trips CB on excess jumps, "
+        "slashes outliers across active + pending stake, and credits honest providers"
+    ),
+    ("StakedOracle", "scheduled_aggregate"): (
+        "ScheduledExecution callback delegating to closed-cycle do_aggregate with "
+        "no caller privilege and no reporter bounty"
+    ),
+    ("StakedOracle", "remove_inactive_provider"): (
+        "permissionless slot GC: only removes an owner whose active flag is false "
+        "and whose stake, pending unbond, and unclaimed rewards are all strictly 0"
+    ),
+    ("StakedOracle", "claim_rewards"): (
+        "caller-scoped pull claim of the caller's OWN accrued XEL oracle rewards "
+        "(prw:<caller> zeroed before transfer; cold owner only)"
+    ),
+    ("StakedOracle", "flush_fees"): (
+        "permissionless fee forwarder: sends accrued slashing fees (clamped by "
+        "surplus above total_staked + unclaimed_rewards) only to the configured FeeRouter"
     ),
     ("StakedOracle", "request_unstake"): (
         "caller-scoped unstake request: only moves the caller's OWN active "
@@ -182,6 +200,24 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "caller-scoped pull withdrawal of the caller's OWN unbonded stake "
         "after the mandatory unbonding delay expires (still slashable until "
         "withdrawn)"
+    ),
+    ("VaultEngine", "sp_withdraw"): (
+        "caller-scoped Stability Pool exit path (always allowed even while "
+        "paused or shutdown): withdraws only the caller's OWN compounded xUSD "
+        "deposit plus accrued XEL/xUSD gains"
+    ),
+    ("VaultEngine", "sp_claim"): (
+        "caller-scoped pull claim of the caller's OWN accrued Stability Pool "
+        "XEL liquidation gains and xUSD stability-fee yield"
+    ),
+    ("VaultEngine", "liquidate"): (
+        "permissionless CDP liquidation executor: requires CR < LCR (or < MCR "
+        "in Recovery Mode), absorbs debt via Stability Pool + O(1) redistribution, "
+        "and pays caller only the bounded keeper_tip_bps gas incentive"
+    ),
+    ("VaultEngine", "flush_fees"): (
+        "permissionless fee forwarder: sends accrued XEL/xUSD fees (double-capped "
+        "by uncommitted surplus above collateral & SP balances) only to FeeRouter"
     ),
     ("VaultChat", "register_identity"): (
         "caller-scoped identity binding cryptographically authorized by "
@@ -201,17 +237,26 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "custody, zero sender/recipient addresses stored on-chain, bounded "
         "ciphertext size (4 KB), ring buffer (64 slots), and bounded TTL"
     ),
+    ("Governance", "extend_lock"): (
+        "caller-scoped lock extension: only extends caller's own lock_topos "
+        "(new_unlock >= old_unlock), never shortens lock or moves another user's stake"
+    ),
+    ("Governance", "claim_rewards"): (
+        "caller-scoped pull claim of the caller's OWN accrued XEL/xUSD real-yield "
+        "staking rewards (px/pu zeroed before transfer)"
+    ),
     ("Governance", "unstake"): (
         "caller-scoped pull withdrawal of the caller's OWN locked stake "
         "after lock_topos expires (always allowed even while paused)"
     ),
     ("Governance", "propose"): (
-        "public proposal creation gated by positive voting power at propose "
-        "time and bounded timelock delay [MIN_DELAY_TOPOS, MAX_DELAY_TOPOS]"
+        "public proposal creation gated by proposal threshold (1% of TVP when "
+        "TVP >= 100), bounded timelock delay [MIN_DELAY_TOPOS, MAX_DELAY_TOPOS], "
+        "and anti-self-call target check"
     ),
     ("Governance", "vote"): (
-        "caller-scoped vote gated by proposal snapshot (last_stake_t <= "
-        "start_t), voting window, and one-vote-per-(proposal, voter) receipt"
+        "caller-scoped vote gated by checkpointed voting power at proposal start "
+        "(expired locks drop boost back to 1x), voting window, and one-vote receipt"
     ),
     ("Governance", "queue_proposal"): (
         "permissionless deadline executor: queues a passed proposal after "
@@ -219,11 +264,11 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
     ),
     ("Governance", "execute_proposal"): (
         "permissionless timelock executor: executes a queued proposal only "
-        "after its timelock ETA has elapsed"
+        "after its timelock ETA has elapsed and prechecks is_contract_callable"
     ),
     ("Governance", "cancel_proposal"): (
-        "authorized by proposer identity or active guardian membership; "
-        "blocked once executed"
+        "strictly proposer-only before execution (guardian cancellations require "
+        "multisig quorum via GOP_CANCEL_PROP)"
     ),
     ("VaultLaunch", "sell"): (
         "exit path, public by design and NEVER blockable (not by pause, not "
@@ -894,6 +939,27 @@ class SilexLinter:
                          f"at deposit time (PrivacyMixer V4 flaw) — accept a "
                          f"client-computed commitment hash instead")
 
+    def check_entry_nonzero_return(self) -> None:
+        """R12 — every `entry` must return 0 (or 0u64).
+
+        On XELIS XVM (vm.rs), any non-zero u64 returned by an entry chunk is
+        interpreted as an error exit code, triggering RefundDeposits and a full
+        state rollback (caught live on PrivacyMixerV6 v6.1.0).
+        """
+        for fn in self.functions():
+            if fn.kind != "entry":
+                continue
+            body = self.sf.masked[fn.body_start:fn.body_end]
+            for m in re.finditer(r"\breturn\b([^\n;{}]*)", body):
+                expr = m.group(1).strip()
+                if expr not in ("0", "0u64"):
+                    line = self.sf.line_of_offset(fn.body_start + m.start())
+                    self.add(
+                        "R12-entry-nonzero-return", "BLOCKER", line,
+                        f"entry `{fn.name}` returns `{expr or '<empty>'}` — XELIS XVM "
+                        f"treats any non-zero entry return as failure (full rollback + "
+                        f"deposit refund). Return 0 and report details via fire_rpc_event.")
+
     def run(self) -> List[Finding]:
         self.check_transfers()
         self.check_rug_switch()
@@ -905,6 +971,7 @@ class SilexLinter:
         self.check_stale_comments()
         self.check_dead_code()
         self.check_deposit_addr_leak()
+        self.check_entry_nonzero_return()
         self.findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.line, f.rule))
         return self.findings
 

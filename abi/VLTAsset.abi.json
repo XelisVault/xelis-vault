@@ -1,0 +1,116 @@
+{
+  "data": [
+    {
+      "entry_id": 6,
+      "name": "init_vlt",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset_id",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 7,
+      "name": "set_governance",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gov",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 8,
+      "name": "lock_governance",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "create_vesting",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "beneficiary",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "cliff_topos",
+          "type": "u64"
+        },
+        {
+          "name": "duration_topos",
+          "type": "u64"
+        },
+        {
+          "name": "revocable",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 10,
+      "name": "release_genesis_contract",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "dest_contract",
+          "type": "Hash"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "release_genesis_address",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "dest",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "finalize_genesis",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "claim_vested",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

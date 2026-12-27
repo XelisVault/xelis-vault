@@ -20,19 +20,22 @@ contracts/
   launchpad/VaultLaunch.slx    the launchpad (active product, self-contained)
   dex/LaunchDEX.slx            the AMM (v2.0.0: proportional LP minting fix, launchpad-pinned + open seeding)
   community/CommunityLaunch.slx  the permissionless community-coin factory (v1.0.1)
-  mixer/PrivacyMixerV6.slx     the privacy pool (v6.0.0: Ristretto255 fixed-base DLEQ ring dead-drop)
+  mixer/PrivacyMixerV6.slx     the privacy pool (v6.1.1: Ristretto255 fixed-base DLEQ ring dead-drop, LIVE mainnet)
   mixer/superseded/            archived V4 & V5 (historical reference + R11 regression corpus)
-  oracle/StakedOracle.slx      bounded stake-weighted median oracle (v2.0.0, ReadOnlyStorage-ready)
-  vault/VaultEngine.slx        single-contract CDP engine + native xUSD (v4.0.0, BTreeStore redemptions)
-  chat/VaultChat.slx           zero-custody identity registry + sealed dead-drop mailbox (v2.0.0)
-  governance/Governance.slx    consolidated Governance + Timelock + Guardian Multisig (v2.0.0)
+  token/VLTAsset.slx           native fixed-supply 10M VLT issuer + immutable genesis + cliff/linear vesting (v1.0.0)
+  oracle/StakedOracle.slx      stake-weighted median + 3-cycle TWAP oracle + ScheduledExecution (v3.0.0)
+  vault/VaultEngine.slx        CDP engine + native xUSD + O(1) Stability Pool + redistribution + Global Settlement (v5.0.0)
+  revenue/FeeRouter.slx        4-way XEL/xUSD revenue splitter (45/25/15/15) + DAO treasury/buffer (v1.0.0)
+  governance/Governance.slx    veVLT real-yield staking + checkpointed voting + typed timelock + multisig (v3.0.0)
+  chat/VaultChat.slx           zero-custody identity registry + sealed dead-drop mailbox (v2.0.1)
 abi/                           transaction-facing entry tables (compile artifacts, CI-pinned)
-sdk/xvault/                    Python CLI + SDK (incl. chat.py X3DH/DR & mixer_v6.py reference)
-scripts/                       CI tooling: linter, chunk-id verifier, compile check, structure check
+sdk/xvault/                    Python CLI + SDK (incl. chat.py X3DH/DR, mixer_v6.py, protocol.py entry IDs)
+sdk/xvm-tests/                 Rust XVM end-to-end integration test suite (silex-cli v1.1.0 library)
+scripts/                       CI tooling: linter (R1-R12), chunk-id verifier, compile check, parity & structure checks
 tests/                         reference tests (Python <-> contract parity + economic fuzzers)
-docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / ORACLE / VAULT / CHAT / GOVERNANCE / SECURITY / ARCHITECTURE
+docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / TOKEN / ORACLE / VAULT / FEES / CHAT / GOVERNANCE / SECURITY / ARCHITECTURE
 legacy/                        the 51 v12 contracts, archived read-only
-.github/workflows/ci.yml       strict CI: lint + chunks + compile + tests + structure + audits
+.github/workflows/ci.yml       strict CI: lint + chunks + compile + parity + tests + xvm-integration + structure + audits
 ```
 
 Each active contract lives in its own family directory
@@ -301,3 +304,51 @@ launchpad pin serving only as the moderation hook (per-pool
 buys-pause). See COMMUNITY_LAUNCH.md §10 and UPGRADES.md §6.
 
 ---
+
+## v19 — the xUSD + VLT core suite (self-contained, DAO-locked, real yield)
+
+The core stablecoin and governance suite now ships as 6 tightly scoped,
+`ContractVersion::V1`-compatible contracts (compatible with both mainnet
+`v1.25.0` and testnet `v1.26.0`), verified end-to-end on the real XVM
+(`sdk/xvm-tests/`):
+
+```
+                      +-----------------------------+
+                      |   VLTAsset (10M Fixed VLT)  |
+                      |   genesis + cliff vesting   |
+                      +--------------+--------------+
+                                     |
+        +----------------------------+----------------------------+
+        | (staked veVLT)                                          | (rewards)
+        v                                                         |
++-----------------------+    gov_* (get_contract_caller)    +-----+-----------------+
+|    Governance v3      | --------------------------------> |    VaultEngine v5     |
+|  checkpoints + typed  | ---+                              |  XEL -> xUSD CDP      |
+|  timelock + multisig  |    |                              |  O(1) Stability Pool  |
++-----------+-----------+    |                              |  O(1) redistribution  |
+            ^                +----------------------------> |  BTree redemptions    |
+            | 45% XEL / pro-rata xUSD                       |  Global Settlement    |
+            |                                               +---+--------+----------+
+            |                                                   |        ^
++-----------+-----------+   15% XEL   +---------------------+   |        | ReadOnlyStorage
+|       FeeRouter       | ----------> |   StakedOracle v3   | <-+        | (f:<id>:px|tw|tp|cb|ms)
+| 45% stakers / 25% buf |             |  median + 3c TWAP   |            |
+| 15% oracle  / 15% tre |             | ScheduledExecution  | -----------+
++-----------------------+             +---------------------+
+            ^
+            | protocol fees (VaultEngine v5, StakedOracle v3, LaunchDEX v2, VaultLaunch v4)
+```
+
+Key architectural invariants:
+- **Zero EOA control post-lock:** once `lock_governance()` runs on `VLTAsset`,
+  `StakedOracle`, `VaultEngine`, and `FeeRouter`, every `pub fn gov_*` strictly
+  requires `get_contract_caller() == GOV_KEY`.
+- **Zero cross-call wallet friction for reads/swaps:** `VaultEngine` reads
+  `StakedOracle` via `ReadOnlyStorage`, never requiring `txperm` for vault
+  operations.
+- **Strict `entry` exit code `0` (`R12`):** enforced across all active contracts
+  by `scripts/lint_silex.py` so XVM never silently rolls back state.
+- **Untouched pinned contracts:** `VaultLaunch.slx`, `LaunchDEX.slx`,
+  `CommunityLaunch.slx`, and `PrivacyMixerV6.slx` remain byte-identical to
+  their audited/live baselines.
+

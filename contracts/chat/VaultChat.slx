@@ -33,7 +33,7 @@
 //    15  get_mailbox_count   16  get_sealed          17  get_version
 // ============================================================================
 
-const VERSION: string = "VaultChat v2.0.0"
+const VERSION: string = "VaultChat v2.0.1"
 
 const MAX_CIPHERTEXT_BYTES: u64 = 4096
 const MAILBOX_RING_SIZE: u64 = 64
@@ -57,7 +57,9 @@ const EV_PAUSED: u64 = 5
 // 0. Constructor
 hook constructor() -> u64 {
     let s: Storage = Storage::new()
-    let deployer: Address = Transaction::current().unwrap().source()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
     s.store(ADMIN_KEY, deployer)
     s.store(PAUSED_KEY, false)
     return 0
@@ -90,7 +92,13 @@ fn mail_count_key(mailbox_id: Hash) -> string {
 
 // 5. Canonical domain-separated signing payload for wallet-to-chat binding
 fn reg_payload(owner: Address, identity_pk: Hash, signed_prekey: Hash, version: u64) -> bytes {
-    return "XVCHAT2:ID:".to_bytes() + get_contract_hash().to_bytes() + owner.to_bytes() + identity_pk.to_bytes() + signed_prekey.to_bytes() + version.to_be_bytes()
+    let p: bytes = "XVCHAT2:ID:".to_bytes()
+    p.extend(get_contract_hash().to_bytes())
+    p.extend(owner.to_bytes())
+    p.extend(identity_pk.to_bytes())
+    p.extend(signed_prekey.to_bytes())
+    p.extend(version.to_be_bytes())
+    return p
 }
 
 // 6. Register or re-bind X25519 chat identity + signed prekey using native
@@ -117,8 +125,8 @@ entry register_identity(identity_pk: Hash, signed_prekey: Hash, prekey_sig: byte
     s.store(id_key(caller, "act"), true)
     s.store(id_key(caller, "tp"), get_current_topoheight())
 
-    emit_event(EV_IDENTITY_REGISTERED, [caller.to_string(), next_ver.to_string(10u32)])
-    return next_ver
+    fire_rpc_event(EV_IDENTITY_REGISTERED, [caller.to_string(), next_ver.to_string(10u32)])
+    return 0
 }
 
 // 7. Rotate signed prekey (authenticated by wallet signature)
@@ -146,8 +154,8 @@ entry rotate_prekey(new_prekey: Hash, new_prekey_sig: bytes, wallet_sig: Signatu
     s.store(id_key(caller, "ver"), next_ver)
     s.store(id_key(caller, "tp"), get_current_topoheight())
 
-    emit_event(EV_PREKEY_ROTATED, [caller.to_string(), next_ver.to_string(10u32)])
-    return next_ver
+    fire_rpc_event(EV_PREKEY_ROTATED, [caller.to_string(), next_ver.to_string(10u32)])
+    return 0
 }
 
 // 8. Revoke chat identity (caller only)
@@ -160,7 +168,7 @@ entry revoke_identity() -> u64 {
     require(is_act, "inactive")
     s.store(id_key(caller, "act"), false)
     s.store(id_key(caller, "tp"), get_current_topoheight())
-    emit_event(EV_IDENTITY_REVOKED, [caller.to_string()])
+    fire_rpc_event(EV_IDENTITY_REVOKED, [caller.to_string()])
     return 0
 }
 
@@ -183,15 +191,15 @@ entry post_sealed(mailbox_id: Hash, ciphertext: bytes, ttl_topos: u64) -> u64 {
     s.store(mail_key(mailbox_id, slot) + ":ex", exp_topo)
     s.store(ckey, count + 1)
 
-    emit_event(EV_SEALED_POSTED, [mailbox_id.to_hex(), slot.to_string(10u32)])
-    return slot
+    fire_rpc_event(EV_SEALED_POSTED, [mailbox_id.to_hex(), slot.to_string(10u32)])
+    return 0
 }
 
 // 10. Pause/unpause writes (admin)
 entry set_paused(paused: bool) -> u64 {
     only_admin()
     Storage::new().store(PAUSED_KEY, paused)
-    emit_event(EV_PAUSED, [paused ? "true" : "false"])
+    fire_rpc_event(EV_PAUSED, [paused ? "true" : "false"])
     return 0
 }
 

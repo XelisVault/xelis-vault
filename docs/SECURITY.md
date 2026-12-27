@@ -36,49 +36,79 @@ Honest words, because "audited" gets people hurt:
 
 ### Current Protocol Suite (internally audited, machine-checked in CI, no external audit yet)
 
-All 8 active contracts under `contracts/` compile cleanly with `silex-cli`,
+All 10 active contracts under `contracts/` compile cleanly with `silex-cli v1.1.0`
+(`ContractVersion::V1` — compatible with mainnet `v1.25.0` and testnet `v1.26.0`),
 match their committed `abi/*.abi.json` byte-for-byte, match their header
-`CHUNK TABLE` exactly, and pass `scripts/lint_silex.py` with **0 BLOCKER /
-0 ERROR / 0 WARNING**:
+`CHUNK TABLE` exactly, pass `scripts/verify_core_parity.py` (3-way source/ABI/SDK
+parity + 18 `gov_*` signatures), and pass `scripts/lint_silex.py` (`R1`–`R12`)
+with **0 BLOCKER / 0 ERROR / 0 WARNING**:
 
-- **`LaunchDEX.slx` v2.0.0** — fixes the critical v1.4.1 1:1 LP minting bug
-  in `add_liquidity` by enforcing exact proportional Uniswap-V2 share minting
-  `min(floor(xel_eff * tl / x), floor(tok_eff * tl / y))` in `u128` with
-  overflow guards, plus `get_contract_caller()` pin setters.
+- **`LaunchDEX.slx` v2.0.0** — unchanged (mainnet/v4 audit pin preserved); fixes the
+  critical v1.4.1 1:1 LP minting bug in `add_liquidity`.
 - **`PrivacyMixerV6.slx` v6.1.1 (LIVE on XELIS Mainnet:
   `6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8`)** —
-  supersedes archived V5 with fixed-base DLEQ linkable ring signatures
-  (`k = 4..32`, `1/10/100/1000 XEL`) on native Ristretto255 + Merlin v3
-  Transcript, uniform cooldown, user-signed `relayer_fee` + `not_before_topo`,
-  stale 30-day low-liquidity rescue, full point decompression against poisoned
-  decoys, duplicate-pubkey rejection, zero cross-calls, `1e9` emergency pro-rata
-  scaling, double-capped `claim_fees`, plus founder-requested launch-phase
-  `emergency_rescue(destination, amount)` (permanently disabled once
-  `renounce_ownership()` is called — disclosed transparently in
-  `docs/MIXER.md`). Verified end-to-end on the real XELIS v1.25.0 Silex VM
-  (`silex-cli v1.1.0`) and **live on mainnet** (`4/4` seed deposits
-  `exit_code: 0`), catching and fixing **5 VM pitfalls** (`RistrettoPoint`
-  receiver mutation, lazy decompression, opaque `==` quirks, `Scalar` aliasing
-  on `c0`, and non-zero `entry` exit codes reverting transactions).
-- **`StakedOracle.slx` v2.0.0** — bounded committee (`MAX_PROVIDERS = 32`),
-  pure stake-weighted median (Sybil split-invariant), mandatory unbonding delay,
-  slashing across both active and pending unbonding stake, `ReadOnlyStorage`
-  layout (`f:<id>:px|tp|cb|ms`), double-capped `claim_fees`, no
-  `force_update_price` backdoor.
-- **`VaultEngine.slx` v4.0.0** — single-contract CDP with native mintable
-  `xUSD`, `ReadOnlyStorage` oracle reads, `MemoryStorage` reentrancy guard,
-  price-independent `BTreeStore` redemption index (`coll_per_debt`), all 3
-  legacy liquidation bugs fixed, double-capped `claim_fees`, no volatile 1:1
-  PSM, no broken `*_confidential` stubs.
-- **`VaultChat.slx` v2.0.0** — zero-custody identity registry verified via
-  `Signature::verify(payload, caller.to_point())` (contract-hash bound) plus
-  opaque sealed dead-drop mailbox; paired with `sdk/xvault/xvault/chat.py`
-  (X3DH + Double Ratchet + ChaCha20-Poly1305 AEAD, Sealed Sender, zero XOR
-  fallback).
-- **`Governance.slx` v2.0.0** — consolidated Governance + Timelock + Guardian
-  Multisig with stake-timestamp proposal snapshots (`last_stake_t <= start_t`),
-  bounded timelock delays, quorum-gated guardian ops, no
-  `execute_emergency_withdraw`.
+  unchanged; fixed-base DLEQ linkable ring signatures on native Ristretto255 +
+  Merlin v3 Transcript.
+- **`VLTAsset.slx` v1.0.0** — fixed 10,000,000 `VLT` cap (`MaxSupplyMode::Fixed`,
+  zero `mint`), sealed genesis allocations, cliff/linear vesting, revocable
+  future-accrual-only `gov_revoke_vesting` (`get_contract_caller() == GOV_KEY`),
+  strict `return 0` (`R12`), `fire_rpc_event`.
+- **`StakedOracle.slx` v3.0.0** — fixes v2 Sybil ×32 slot duplication (`pr:`,
+  `psl:`), adds `remove_inactive_provider`, cold/hot key separation (`set_feeder`),
+  closed-cycle enforcement + `ScheduledExecution::new_at_topoheight` auto-aggregation,
+  slashing across active & unbonding submitters, rolling 3-cycle TWAP, honest
+  provider XEL rewards (`claim_rewards`), `gov_reset_cb_with_anchor` CB recovery,
+  bounded `unbond_topos` `[720, 518400]` & `cycle_topos` `[5, 120]`,
+  `get_contract_caller() == GOV_KEY` lock, strict `return 0` (`R12`),
+  `fire_rpc_event`.
+- **`VaultEngine.slx` v5.0.0** — fixes v4 non-zero entry rollbacks (`R12`),
+  removes immortal-vault `grace_topos`, switches to principal-only burn (stability
+  fee interest stays in circulation split SP/`FeeRouter`), unified `debt_shares` +
+  `fee_index` (`u128`) for price/time-invariant BTree keys, `MIN_DEBT = 50 xUSD`,
+  `DEBT_CEILING = 250k xUSD`, `"liqfirst"` underwater redemption guard, dynamic
+  `baseRate`, Liquity-style O(1) Stability Pool (`P/S/epoch/scale`), O(1)
+  redistribution (`L_COLL`/`L_SHARES`/`L_PRINC`, including `TOTAL_SHARES_KEY` /
+  `TOTAL_PRINC_KEY` decrements when `other_shares == 0`), Recovery Mode (`220%`
+  TCR), `liquidate_direct`, Global Settlement (`gov_trigger_shutdown`),
+  `get_contract_caller() == GOV_KEY` lock, `fire_rpc_event`.
+- **`FeeRouter.slx` v1.0.0** — 4-way XEL splitter (`45%` stakers → `Governance`,
+  `25%` surplus buffer, `15%` oracle rewards → `StakedOracle`, `15%` treasury;
+  proportional xUSD split across stakers/buffer/treasury), permissionless
+  `distribute`, DAO-locked `gov_*` actions, zero single-EOA claim switch, strict
+  `return 0` (`R12`), `fire_rpc_event`.
+- **`Governance.slx` v3.0.0** — typed cross-contract proposal dispatch
+  (`ACT_EMPTY..ACT_STR_THREE_U64`) with `is_contract_callable` precheck,
+  binary-searched `(topo, vp)` checkpoints (expired locks drop boost to 1x),
+  `1%` proposal threshold, anti-self-call (`target != get_contract_hash()`),
+  proposer-only `cancel_proposal`, quorum-gated guardian ops + 2/3 super-quorum
+  `GOP_GLOBAL_SHUTDOWN`, O(1) real-yield XEL+xUSD staking rewards, strict
+  `return 0` (`R12`), `fire_rpc_event`.
+- **`VaultChat.slx` v2.0.1** — fixes constructor (`get_caller()`), strict
+  `return 0` on all entries (`R12`), `fire_rpc_event`, zero custody, wallet
+  signature binding + opaque sealed dead-drop mailbox.
+
+### End-to-End Real XVM Verification (`sdk/xvm-tests/`)
+
+Because `silex-cli v1.1.0`'s CLI fixture deserializer rejects `Hash`/`Address`
+arguments before registering `JSON_REGISTRY`, the core suite is verified
+end-to-end in Rust directly against `silex-cli v1.1.0` / `xelis_common`
+(`sdk/xvm-tests/tests/core_protocol_xvm.rs`, CI job `xvm-integration`),
+exercising native `VLT`/`XUSD` creation, Sybil slot protection,
+`ScheduledExecution` auto-aggregation, outlier slashing, CDP borrowing/repaying,
+Stability Pool liquidation, `FeeRouter -> Governance` real-yield rewards, typed
+proposal execution, CB reset, BTree redemption, team vesting, and 2/3 Global
+Settlement. This suite caught and fixed **7 real XVM pitfalls** invisible to
+compilation alone: uppercase-only asset ticker enforcement (`"xUSD"` -> `"XUSD"`),
+`SCHEDULED_AGG_MAX_GAS` raised to `5_000_000` to avoid `NotEnoughGas`,
+`bytes::extend()` replacing `bytes + bytes` (which throws `IllegalState` at
+runtime) in both `VaultEngine.cr_key` and `VaultChat.reg_payload`,
+`BTreeStore::seek` rejecting empty `b""` (`cr_key(0, 0)` used for
+`BTreeSeekBias::First`), `xelis-vm` ternary heap aliasing in
+`VaultEngine.redeem` (detached via `+ 0`, updating `rem_xusd` last), and
+`StakedOracle.do_aggregate` bubble-sort `ArrayCall` pointer aliasing (detached
+via `+ 0`, unused `addrs` array removed, verified with strictly descending
+adversarial submissions on the real XVM).
+
 
 ### v17 (historical context)
 
@@ -165,8 +195,9 @@ the CI rules.
 
 Every push and PR runs `.github/workflows/ci.yml`:
 
-1. **silex-lint** — the 11 audit-derived rules; any BLOCKER/ERROR fails the
-   build. Reports are uploaded as artifacts.
+1. **silex-lint** — the 12 audit-derived rules (`R1`–`R12`, including
+   `R12-entry-nonzero-return` forbidding non-zero `entry` returns); any
+   BLOCKER/ERROR fails the build. Reports are uploaded as artifacts.
 2. **chunk-ids** — the documented chunk table of each contract must match
    the declaration order exactly, and the mixer must contain **zero**
    inter-contract calls (single-contract invariant).
