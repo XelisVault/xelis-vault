@@ -65,6 +65,9 @@ try:
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("blake3 package is required for mixer_relayer.py") from exc
 
+# Mainnet emergency rescue at topoheight 10666922. Do not rely on cached RPC
+# responses for this deployment. A zero-share release can consume the note.
+RETIRED_V6 = "6a1f7c7e99d63db0d4839b569426107d576382f4cda39ee7dc1c69fc8c6231e8"
 ZERO_ASSET = "0" * 64
 RATE_LIMIT_BURST = 10
 RATE_LIMIT_WINDOW_S = 60.0
@@ -112,7 +115,14 @@ class RelayerBackend:
         wallet_url: str,
         wallet_auth: Optional[Tuple[str, str]],
         daemon_urls: List[str],
+        network: str = "mainnet",
     ) -> None:
+        if network not in ("devnet", "testnet", "mainnet"):
+            raise ValueError("invalid MIXER_NETWORK")
+        self.network = network
+        self.pending = {}
+        self.is_v62 = False
+        self.denoms = DENOMS
         self.contract = contract.lower()
         self.contract_bytes = bytes.fromhex(self.contract)
         self.wallet_url = wallet_url
@@ -142,9 +152,11 @@ class RelayerBackend:
 
         online, wallet_topo = self._wallet_sync_status()
         lag = (daemon_topo - wallet_topo) if (wallet_topo is not None and daemon_topo > 0) else 999999
-        if online and lag <= max_lag:
+        if online and abs(lag) <= max_lag:
             return True, wallet_topo
 
+        if self.network != "mainnet":
+            return False, wallet_topo
         with self._restart_lock:
             now = time.monotonic()
             if now - self._last_restart_ts < 30.0:
@@ -242,13 +254,15 @@ class RelayerBackend:
             return None
 
     def health(self) -> Dict[str, Any]:
+        if self.contract == RETIRED_V6:
+            return {"status": "retired", "contract": self.contract, "emode": True}
         info = self.daemon_rpc("get_info")
         daemon_topo = int(info.get("topoheight") or 0)
         rel_addr = self.wallet_rpc("get_address")
         rel_bal = int(self.wallet_rpc("get_balance", {"asset": ZERO_ASSET}) or 0)
         wallet_online, wallet_topo = self._wallet_sync_status()
         wallet_lag = (daemon_topo - wallet_topo) if (wallet_topo is not None and daemon_topo > 0) else None
-        counts = {str(d): int(self.read_key(f"cnt:{d}") or 0) for d in range(len(DENOMS))}
+        counts = {str(d): int(self.read_key(f"cnt:{d}") or 0) for d in range(len(self.denoms))}
         return {
             "status": "ok",
             "network": info.get("network"),
@@ -271,24 +285,32 @@ class RelayerBackend:
             ],
         }
 
+    def unlock_height(self, denom_idx: int, idx: int) -> int:
+        height = self.read_key(f"u:{denom_idx}:{idx}")
+        if type(height) is not int or height <= 0:
+            raise ValueError(f"missing unlock height for note {idx}")
+        return height
+
     def pool(self, denom_idx: int) -> Dict[str, Any]:
-        if denom_idx not in range(len(DENOMS)):
-            raise ValueError("denom_idx must be 0..3")
+        if denom_idx not in range(len(self.denoms)):
+            raise ValueError("invalid pool index")
         count = int(self.read_key(f"cnt:{denom_idx}") or 0)
         notes = []
         for idx in range(count):
             pk = self.read_key(f"pk:{denom_idx}:{idx}")
-            unlock = int(self.read_key(f"u:{denom_idx}:{idx}") or 0)
+            unlock = self.unlock_height(denom_idx, idx)
             if isinstance(pk, (bytes, bytearray)) and len(pk) == 32:
                 notes.append({"index": idx, "pk_hex": bytes(pk).hex(), "unlock_topo": unlock})
         return {
             "denom_idx": denom_idx,
-            "amount_atomic": DENOMS[denom_idx],
+            "amount_atomic": self.denoms[denom_idx],
             "count": count,
             "notes": notes,
         }
 
     def relay(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.contract == RETIRED_V6:
+            raise ValueError("V6.1 retired after emergency rescue")
         denom_idx = int(payload["denom_idx"])
         ring_indices = [int(i) for i in payload["ring_indices"]]
         ki_bytes = bytes.fromhex(str(payload["key_image"]))
@@ -298,7 +320,7 @@ class RelayerBackend:
         relayer_fee = int(payload["relayer_fee"])
         not_before_topo = int(payload["not_before_topo"])
 
-        if denom_idx not in range(len(DENOMS)):
+        if denom_idx not in range(len(self.denoms)):
             raise ValueError("invalid denom_idx")
         k = len(ring_indices)
         if k < 1 or k > MAX_RING_SIZE or len(responses) != k:
@@ -311,20 +333,25 @@ class RelayerBackend:
             raise ValueError("each response must be 32 bytes")
 
         min_fee, max_gas = fee_and_gas_for_ring(k)
+        if self.is_v62 and relayer_fee > self.denoms[denom_idx] // 4:
+            raise ValueError("fee exceeds 25% of note, use self-release")
         if relayer_fee < min_fee or relayer_fee > MAX_RELAYER_FEE:
             raise ValueError(f"relayer_fee must be in [{min_fee}, {MAX_RELAYER_FEE}] for k={k}")
 
         info = self.daemon_rpc("get_info")
-        if info.get("network") != "mainnet":
-            raise ValueError("daemon is not mainnet")
+        if info.get("network") != self.network or self.wallet_rpc("get_network") != self.network:
+            raise ValueError("wallet or daemon network mismatch")
+        if crypto.address_network(recipient) != ("mainnet" if self.network == "mainnet" else "testnet"):
+            raise ValueError("recipient network mismatch")
         now_topo = int(info["topoheight"])
         if now_topo < not_before_topo:
             raise ValueError("not_before_topo not reached yet")
 
-        emode = bool(self.read_key("em") or False)
+        if self.read_key("em") is not False:
+            raise ValueError("emergency mode active or unknown")
         count = int(self.read_key(f"cnt:{denom_idx}") or 0)
         stale_escape = False
-        if k < MIN_RING_SIZE and not emode:
+        if k < MIN_RING_SIZE:
             if count < MIN_RING_SIZE:
                 stale_escape = True
             else:
@@ -338,11 +365,10 @@ class RelayerBackend:
         for idx in ring_indices:
             if idx < 0 or idx >= count:
                 raise ValueError(f"ring index out of range: {idx}")
-            unlock = int(self.read_key(f"u:{denom_idx}:{idx}") or 0)
-            if not emode:
-                req_topo = unlock + STALE_POOL_ESCAPE_TOPOS if stale_escape else unlock
-                if now_topo < req_topo:
-                    raise ValueError(f"note {idx} still locked until topo {req_topo}")
+            unlock = self.unlock_height(denom_idx, idx)
+            req_topo = unlock + STALE_POOL_ESCAPE_TOPOS if stale_escape else unlock
+            if now_topo < req_topo:
+                raise ValueError(f"note {idx} still locked until topo {req_topo}")
             pk = self.read_key(f"pk:{denom_idx}:{idx}")
             if not isinstance(pk, (bytes, bytearray)) or len(pk) != 32:
                 raise ValueError(f"missing pubkey for index {idx}")
@@ -368,7 +394,19 @@ class RelayerBackend:
             val_u64(not_before_topo),
         ]
         with self.submit_lock:
-            self.ensure_wallet_synced(now_topo)
+            online, topo = self.ensure_wallet_synced(now_topo)
+            if not online or topo is None or abs(now_topo - topo) > 40:
+                raise ValueError("wallet not synchronized")
+            now = time.monotonic()
+            self.pending = {key: expiry for key, expiry in self.pending.items() if expiry > now}
+            if ki_hash in self.pending or self.read_key(f"ki:{ki_hash}"):
+                raise ValueError("key_image pending or spent")
+            if self.read_key("em") is not False:
+                raise ValueError("emergency mode active or unknown")
+            if self.wallet_rpc("get_address") == recipient:
+                raise ValueError("self-release earns no bounty")
+            # A timeout may happen after broadcast. Suppress immediate duplicates.
+            self.pending[ki_hash] = now + 120
             tx_res = self.wallet_rpc("build_transaction", {
                 "invoke_contract": {
                     "contract": self.contract,
@@ -474,7 +512,18 @@ def main() -> None:
     bind_port = int(os.environ.get("BIND_PORT", "8765"))
     allowed_origin = os.environ.get("ALLOWED_ORIGIN", "*").strip()
 
-    backend = RelayerBackend(contract, wallet_url, wallet_auth, daemon_urls)
+    network = os.environ.get("MIXER_NETWORK", "mainnet")
+    if network != "mainnet" and not os.environ.get("DAEMON_URLS", "").strip():
+        raise SystemExit("Set DAEMON_URLS explicitly for non-mainnet operation")
+    backend = RelayerBackend(contract, wallet_url, wallet_auth, daemon_urls, network)
+    version = os.environ.get("MIXER_VERSION", "6.1")
+    if version == "6.2":
+        from mixer62 import VALUES, check_module
+        check_module(backend)
+        backend.is_v62 = True
+        backend.denoms = VALUES
+    elif version != "6.1":
+        raise SystemExit("Unsupported MIXER_VERSION")
     limiter = RateLimiter(RATE_LIMIT_BURST, RATE_LIMIT_WINDOW_S)
 
     def _watchdog_loop() -> None:

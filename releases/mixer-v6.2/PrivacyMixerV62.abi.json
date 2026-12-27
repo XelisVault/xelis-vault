@@ -1,0 +1,130 @@
+{
+  "data": [
+    {
+      "entry_id": 11,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pubkey",
+          "type": "bytes"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "release",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "denom_idx",
+          "type": "u8"
+        },
+        {
+          "name": "ring_indices",
+          "type": "u64[]"
+        },
+        {
+          "name": "key_image",
+          "type": "bytes"
+        },
+        {
+          "name": "c0",
+          "type": "bytes"
+        },
+        {
+          "name": "responses",
+          "type": "bytes[]"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "relayer_fee",
+          "type": "u64"
+        },
+        {
+          "name": "not_before_topo",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "retire_deposits",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "claim_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 27,
+      "name": "schedule_rescue",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "destination",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 29,
+      "name": "cancel_rescue",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 30,
+      "name": "emergency_rescue",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "destination",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 31,
+      "name": "restore_reserve",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 32,
+      "name": "renounce_ownership",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

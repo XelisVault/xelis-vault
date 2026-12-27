@@ -668,8 +668,12 @@ def test_v6_emergency_rescue_owner_only_and_disabled_after_renounce():
         sim.emergency_rescue("owner", "xel:safe", 1)
 
 
-def test_v6_live_silex_vm_end_to_end():
-    """Execute PrivacyMixerV6.1 live on the real XELIS v1.25.0 Silex VM when
+@pytest.mark.parametrize("source,pool", [
+    ("contracts/mixer/PrivacyMixerV6.slx", 0),
+    *(("releases/mixer-v6.2/PrivacyMixerV62.slx", pool) for pool in range(4)),
+])
+def test_v6_live_silex_vm_end_to_end(source, pool):
+    """Execute V6.1 and V6.2.1 on the real XELIS v1.25.0 Silex VM when
     silex-cli v1.1.0 is installed locally (skipped gracefully on CI v1.0.0)."""
     import json
     import shutil
@@ -678,10 +682,11 @@ def test_v6_live_silex_vm_end_to_end():
     import blake3
     from xvault import crypto
     from xvault.mixer_v6 import (
-        DENOM_0, keygen, scalar_encode, sign_ring,
+        DENOMS, keygen, scalar_encode, sign_ring,
         val_array, val_bytes, val_u8, val_u64,
     )
 
+    amount = DENOMS[pool]
     cli = os.environ.get("SILEX_CLI_V110", "")
     if not cli:
         cand = os.path.expanduser("~/.local/bin/silex-cli-v1.1.0")
@@ -693,7 +698,7 @@ def test_v6_live_silex_vm_end_to_end():
         pytest.skip("installed silex-cli lacks `run` subcommand")
 
     root = os.path.join(os.path.dirname(__file__), "..")
-    orig_slx = open(os.path.join(root, "contracts", "mixer", "PrivacyMixerV6.slx"), encoding="utf-8").read()
+    orig_slx = open(os.path.join(root, source), encoding="utf-8").read()
     # Temporary shim for silex-cli v1.1.0 JSON arg parser (lacks opaque Address input)
     harness_src = orig_slx.replace(
         "    recipient: Address,\n    relayer_fee: u64,\n    not_before_topo: u64\n) -> u64 {\n    let s: Storage = Storage::new()",
@@ -727,31 +732,30 @@ def test_v6_live_silex_vm_end_to_end():
             {"key": {"type": "string", "value": "fb"}, "value": {"type": "u64", "value": "30"}},
             {"key": {"type": "string", "value": "fo"}, "value": {"type": "u64", "value": "0"}},
             {"key": {"type": "string", "value": "cd"}, "value": {"type": "u64", "value": "120"}},
-            {"key": {"type": "string", "value": "pd"}, "value": {"type": "u64", "value": str(len(notes_list) * DENOM_0)}},
-            {"key": {"type": "string", "value": "td"}, "value": {"type": "u64", "value": str(len(notes_list) * DENOM_0)}},
+            {"key": {"type": "string", "value": "pd"}, "value": {"type": "u64", "value": str(len(notes_list) * amount)}},
+            {"key": {"type": "string", "value": "td"}, "value": {"type": "u64", "value": str(len(notes_list) * amount)}},
             {"key": {"type": "string", "value": "tr"}, "value": {"type": "u64", "value": "0"}},
             {"key": {"type": "string", "value": "bp"}, "value": {"type": "u64", "value": "0"}},
             {"key": {"type": "string", "value": "ni"}, "value": {"type": "u64", "value": str(len(notes_list))}},
             {"key": {"type": "string", "value": "ns"}, "value": {"type": "u64", "value": "0"}},
-            {"key": {"type": "string", "value": "cnt:0"}, "value": {"type": "u64", "value": str(len(notes_list))}},
-            {"key": {"type": "string", "value": "cnt:1"}, "value": {"type": "u64", "value": "0"}},
-            {"key": {"type": "string", "value": "cnt:2"}, "value": {"type": "u64", "value": "0"}},
-            {"key": {"type": "string", "value": "cnt:3"}, "value": {"type": "u64", "value": "0"}},
         ]
+        for idx in range(4):
+            data.append({"key": {"type": "string", "value": f"cnt:{idx}"},
+                         "value": {"type": "u64", "value": str(len(notes_list) if idx == pool else 0)}})
         for i, (_, pk) in enumerate(notes_list):
-            data.append({"key": {"type": "string", "value": f"pk:0:{i}"}, "value": {"type": "bytes", "value": list(pk)}})
-            data.append({"key": {"type": "string", "value": f"u:0:{i}"}, "value": {"type": "u64", "value": "220"}})
+            data.append({"key": {"type": "string", "value": f"pk:{pool}:{i}"}, "value": {"type": "bytes", "value": list(pk)}})
+            data.append({"key": {"type": "string", "value": f"u:{pool}:{i}"}, "value": {"type": "u64", "value": "220"}})
             data.append({"key": {"type": "string", "value": f"pks:{blake3.blake3(pk).hexdigest()}"}, "value": {"type": "boolean", "value": True}})
         for ki_b in (spent_kis or []):
             data.append({"key": {"type": "string", "value": f"ki:{blake3.blake3(ki_b).hexdigest()}"}, "value": {"type": "boolean", "value": True}})
         open(fix_path, "w", encoding="utf-8").write(json.dumps({
             "mainnet": False, "topoheight": topo,
             "accounts": {
-                alice_addr: {"balances": {zero_asset: 100_000_000_000}},
+                alice_addr: {"balances": {zero_asset: 1_000_000_000_000}},
                 rel_addr: {"balances": {zero_asset: 10_000_000_000}},
                 bob_addr: {"balances": {zero_asset: 0}},
             },
-            "contracts": {chash_hex: {"balances": {zero_asset: len(notes_list) * DENOM_0}, "data": data}},
+            "contracts": {chash_hex: {"balances": {zero_asset: len(notes_list) * amount}, "data": data}},
         }))
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -761,23 +765,24 @@ def test_v6_live_silex_vm_end_to_end():
         open(slx, "w", encoding="utf-8").write(harness_src)
         open(fix, "w", encoding="utf-8").write(json.dumps({
             "mainnet": False, "topoheight": 100,
-            "accounts": {alice_addr: {"balances": {zero_asset: 100_000_000_000}}},
+            "accounts": {alice_addr: {"balances": {zero_asset: 1_000_000_000_000}}},
         }))
-        r0 = run_vm(slx, fix, exe, 11, [val_bytes(keygen()[1])], alice_addr, {zero_asset: DENOM_0})
+        r0 = run_vm(slx, fix, exe, 11, [val_bytes(keygen()[1])], alice_addr, {zero_asset: amount})
+        assert r0.returncode == 0 and r0.stdout, r0.stderr
         chash_hex = r0.stdout.splitlines()[0].split()[-1]
         chash = bytes.fromhex(chash_hex)
 
         notes = [keygen() for _ in range(4)]
         write_fixture(fix, chash_hex, notes, topo=100)
-        assert "Failed to decompress" in run_vm(slx, fix, exe, 11, [val_bytes(b"\xff" * 32)], alice_addr, {zero_asset: DENOM_0}).stderr
-        assert "duppk" in run_vm(slx, fix, exe, 11, [val_bytes(notes[0][1])], alice_addr, {zero_asset: DENOM_0}).stderr
+        assert "Failed to decompress" in run_vm(slx, fix, exe, 11, [val_bytes(b"\xff" * 32)], alice_addr, {zero_asset: amount}).stderr
+        assert "duppk" in run_vm(slx, fix, exe, 11, [val_bytes(notes[0][1])], alice_addr, {zero_asset: amount}).stderr
 
         write_fixture(fix, chash_hex, notes, topo=225)
         rfee = 1_000_000
         nbf = 220
-        sig = sign_ring(chash, 0, bob_bytes, [0, 1, 2, 3], [n[1] for n in notes], 2, notes[2][0], rfee, nbf)
+        sig = sign_ring(chash, pool, bob_bytes, [0, 1, 2, 3], [n[1] for n in notes], 2, notes[2][0], rfee, nbf)
         base = [
-            val_u8(0), val_array([val_u64(i) for i in range(4)]),
+            val_u8(pool), val_array([val_u64(i) for i in range(4)]),
             val_bytes(sig.key_image), val_bytes(sig.c0),
             val_array([val_bytes(rb) for rb in sig.responses]),
             val_bytes(bob_bytes), val_u64(rfee), val_u64(nbf),

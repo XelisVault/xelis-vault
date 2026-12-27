@@ -1,0 +1,13 @@
+{
+  "network": "mainnet",
+  "version": "6.2.1",
+  "contract": "1ad2e6be4e99cbfa5fceb116c3cc68b2902954a26d78c0ac47f6b15e5b4fd37d",
+  "topoheight": 10675118,
+  "bytecode_sha256": "e3250043e147a4e95e65a15192c3ab3c1a5c51e00e4a0a05aa48287d7caf19b5",
+  "block": "b414082705aa6643897990795114fdec68996f057e8375c6b720caa31195213d",
+  "fees_atomic": {
+    "deployment": 100000000,
+    "gas_used": 681721,
+    "network": 75000
+  }
+}
