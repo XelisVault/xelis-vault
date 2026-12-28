@@ -1,0 +1,32 @@
+{
+  "_comment": "Example 10,000,000 VLT genesis allocation for VLTAsset v1.0.0 (amounts in atomic units, 8 decimals: 1 VLT = 100000000). Replace placeholder addresses before any non-dry-run deploy.",
+  "vestings": [
+    {
+      "label": "core-team-vesting",
+      "beneficiary": "xet:REPLACE_WITH_TEAM_WALLET",
+      "amount": 150000000000000,
+      "cliff_topos": 3153600,
+      "duration_topos": 12614400,
+      "revocable": true
+    }
+  ],
+  "contract_releases": [
+    {
+      "label": "dao-treasury-buffer",
+      "dest_contract": "FeeRouter",
+      "amount": 250000000000000
+    }
+  ],
+  "address_releases": [
+    {
+      "label": "dex-liquidity-seed",
+      "dest": "xet:REPLACE_WITH_LIQUIDITY_WALLET",
+      "amount": 200000000000000
+    },
+    {
+      "label": "community-and-incentives",
+      "dest": "xet:REPLACE_WITH_COMMUNITY_WALLET",
+      "amount": 400000000000000
+    }
+  ]
+}

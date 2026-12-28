@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from . import core_cli
 from . import crypto
 from . import dex as dexmod
 from .dex import (DexReader, claim_lp_fees_params, set_fee_split_params,
@@ -1218,6 +1219,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--broadcast", action="store_true",
                     help="send the transaction (default: dry-run)")
     sp.set_defaults(func=cmd_dex_set_fee_split)
+
+    core_cli.register_subparser(sub)
 
     return p
 

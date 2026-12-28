@@ -392,6 +392,7 @@ def _prim(t: str, v: Any) -> dict:
     return {"type": "primitive", "value": {"type": t, "value": v}}
 
 def val_u8(n: int) -> dict:    return _prim("u8", int(n))
+def val_u16(n: int) -> dict:   return _prim("u16", int(n))
 def val_u32(n: int) -> dict:   return _prim("u32", int(n))
 def val_u64(n: int) -> dict:   return _prim("u64", str(int(n)))
 def val_bool(b: bool) -> dict: return _prim("boolean", bool(b))
@@ -505,6 +506,13 @@ class DaemonClient:
         except RPCError:
             return None
 
+    def get_contract_logs(self, tx_hash: str) -> Optional[list]:
+        try:
+            res = self._call("get_contract_logs", {"caller": tx_hash})
+            return res if isinstance(res, list) else None
+        except RPCError:
+            return None
+
 
 # ---------------------------------------------------------------------------
 # Wallet client (writes — requires a LOCAL xelis_wallet RPC)
@@ -521,12 +529,16 @@ class WalletClient:
     def address(self) -> str:
         return self._call("get_address")
 
+    def get_network(self) -> str:
+        return str(self._call("get_network") or "").lower()
+
     def nonce(self) -> int:
         return int(self._call("get_nonce"))
 
     def invoke(self, contract: str, entry_id: int, params: Optional[list] = None,
                deposits: Optional[dict] = None, max_gas: int = INVOKE_GAS,
-               fee: int = INVOKE_FEE, broadcast: bool = True) -> str:
+               fee: int = INVOKE_FEE, broadcast: bool = True,
+               permission: str = "all") -> str:
         """Build + broadcast an invoke_contract transaction. Returns tx hash."""
         def _build() -> str:
             payload = {
@@ -536,7 +548,7 @@ class WalletClient:
                     "entry_id": entry_id,
                     "parameters": params or [],
                     "deposits": deposits or {},
-                    "permission": "all",
+                    "permission": permission,
                 },
                 "fee": {"fixed": fee},
                 "broadcast": broadcast,
@@ -548,6 +560,54 @@ class WalletClient:
             return tx_hash
 
         return _with_retries(_build)
+
+    def deploy_contract(self, module_hex: str, with_constructor: bool = True,
+                        max_gas: int = 10_000_000, deposits: Optional[dict] = None,
+                        fee: int = INVOKE_FEE, broadcast: bool = True) -> str:
+        """Build + broadcast a deploy_contract transaction. Returns contract hash (= tx hash)."""
+        def _build() -> str:
+            deploy_payload: dict[str, Any] = {"contract": module_hex}
+            if with_constructor:
+                deploy_payload["invoke"] = {
+                    "max_gas": max_gas,
+                    "deposits": deposits or {},
+                }
+            else:
+                deploy_payload["invoke"] = None
+            payload = {
+                "deploy_contract": deploy_payload,
+                "fee": {"fixed": fee},
+                "broadcast": broadcast,
+            }
+            result = self._call("build_transaction", payload)
+            tx_hash = result.get("hash") if isinstance(result, dict) else None
+            if not tx_hash:
+                raise RPCError(f"deploy_contract returned no hash: {result}")
+            return tx_hash
+
+        return _with_retries(_build)
+
+    def wait_contract_execution(self, daemon: DaemonClient, tx_hash: str,
+                                timeout: int = TX_CONFIRM_TIMEOUT) -> list:
+        """Poll daemon get_contract_logs until exit_code/exit_error arrives."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            events = daemon.get_contract_logs(tx_hash)
+            if isinstance(events, list):
+                errors = [
+                    e.get("value", {}).get("err", {}).get("message", str(e.get("value")))
+                    for e in events
+                    if isinstance(e, dict) and e.get("type") == "exit_error"
+                ]
+                if errors:
+                    raise RPCError(f"contract execution failed for {tx_hash}: {errors}")
+                for e in events:
+                    if isinstance(e, dict) and e.get("type") == "exit_code":
+                        if e.get("value") != 0:
+                            raise RPCError(f"contract exited with code {e.get('value')} for {tx_hash}")
+                        return events
+            time.sleep(2.5)
+        raise RPCError(f"contract execution not confirmed after {timeout}s for {tx_hash}")
 
     def wait_nonce_advance(self, before: int, timeout: int = TX_CONFIRM_TIMEOUT) -> int:
         t0 = time.time()
