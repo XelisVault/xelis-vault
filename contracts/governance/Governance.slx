@@ -26,22 +26,23 @@
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
-// ----------------------------------------------------------------------------
-//    0   constructor         1   only_guardian       2   checked_add
-//    3   stake_key           4   ck_count_key        5   ck_topo_key
-//    6   ck_vp_key           7   prop_key            8   vote_key
-//    9   gprop_key           10  gconf_key           11  record_checkpoint
-//    12  vp_at_topo          13  do_sync_rewards     14  settle_user_rewards
-//    15  update_reward_debt  16  stake               17  extend_lock
-//    18  unstake             19  sync_rewards        20  claim_rewards
-//    21  propose             22  vote                23  queue_proposal
-//    24  execute_proposal    25  cancel_proposal     26  propose_guardian_op
-//    27  confirm_guardian_op 28  execute_guardian_op 29  set_assets
-//    30  get_stake           31  get_pending_rewards 32  get_proposal
-//    33  get_guardian_info   34  get_stats           35  get_version
+//    0   constructor                 1   only_guardian               2   checked_add
+//    3   stake_key                   4   ck_count_key                5   ck_topo_key
+//    6   ck_vp_key                   7   prop_key                    8   vote_key
+//    9   gprop_key                   10  gconf_key                   11  record_checkpoint
+//    12  vp_at_topo                  13  do_sync_rewards             14  settle_user_rewards
+//    15  update_reward_debt          16  stake                       17  extend_lock
+//    18  unstake                     19  sync_rewards                20  claim_rewards
+//    21  propose                     22  vote                        23  queue_proposal
+//    24  do_execute_proposal         25  execute_proposal            26  scheduled_execute_proposal
+//    27  schedule_execute_proposal   28  cancel_proposal             29  propose_guardian_op
+//    30  confirm_guardian_op         31  execute_guardian_op         32  set_assets
+//    33  get_stake                   34  get_pending_rewards         35  get_proposal
+//    36  get_guardian_info           37  get_stats                   38  get_version
 // ============================================================================
 
-const VERSION: string = "Governance v3.0.0"
+const VERSION: string = "Governance v3.1.0"
+const SCHEDULED_EXEC_MAX_GAS: u64 = 1500000
 
 const MAX_GUARDIANS: u64 = 7
 const MIN_GUARDIANS: u64 = 3
@@ -579,8 +580,7 @@ entry queue_proposal(pid: u64) -> u64 {
     return 0
 }
 
-// 24. Execute a queued typed proposal after timelock ETA (calls target pub fn with real args)
-entry execute_proposal(pid: u64) -> u64 {
+fn do_execute_proposal(pid: u64) {
     let s: Storage = Storage::new()
     require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
     require(s.load(prop_key(pid, "ca")).unwrap_or(false) == false, "cancelled")
@@ -648,6 +648,40 @@ entry execute_proposal(pid: u64) -> u64 {
     require(res == 0, "execfail")
 
     fire_rpc_event(EV_EXECUTED, [pid.to_string(10u32), target.to_hex()])
+    emit_event(EV_EXECUTED, [pid, target])
+}
+
+// 24. Execute a queued typed proposal after timelock ETA (calls target pub fn with real args)
+entry execute_proposal(pid: u64) -> u64 {
+    do_execute_proposal(pid)
+    return 0
+}
+
+// ScheduledExecution callback for timelocked auto-execution
+pub fn scheduled_execute_proposal(pid: u64) -> u64 {
+    do_execute_proposal(pid)
+    return 0
+}
+
+// Schedule automatic execution at timelock ETA (caller funds gas; staker yield untouched)
+entry schedule_execute_proposal(pid: u64) -> u64 {
+    let s: Storage = Storage::new()
+    require(pid < s.load(PROP_COUNT_KEY).unwrap_or(0), "noprop")
+    require(s.load(prop_key(pid, "ca")).unwrap_or(false) == false, "cancelled")
+    require(s.load(prop_key(pid, "ex")).unwrap_or(false) == false, "executed")
+    let eta: u64 = s.load(prop_key(pid, "et")).unwrap_or(0)
+    require(eta > 0, "notqueued")
+    require(eta > get_current_topoheight(), "ready")
+    let se_opt: optional<ScheduledExecution> = ScheduledExecution::new_at_topoheight(
+        scheduled_execute_proposal,
+        [pid],
+        SCHEDULED_EXEC_MAX_GAS,
+        false,
+        eta
+    )
+    require(se_opt.is_some(), "schedfail")
+    let se: ScheduledExecution = se_opt.expect("guarded")
+    fire_rpc_event(EV_QUEUED, [pid.to_string(10u32), se.get_hash().to_hex()])
     return 0
 }
 
@@ -782,6 +816,7 @@ entry execute_guardian_op(gid: u64) -> u64 {
     }
 
     fire_rpc_event(EV_GUARDIAN_OP, [gid.to_string(10u32), "executed", caller.to_string()])
+    emit_event(EV_GUARDIAN_OP, [gid])
     return 0
 }
 

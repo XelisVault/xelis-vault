@@ -31,9 +31,10 @@
 //    9   post_sealed         10  set_paused          11  propose_admin
 //    12  accept_admin        13  get_identity        14  is_active
 //    15  get_mailbox_count   16  get_sealed          17  get_version
+//    18  get_sealed_digest
 // ============================================================================
 
-const VERSION: string = "VaultChat v2.0.1"
+const VERSION: string = "VaultChat v2.1.0"
 
 const MAX_CIPHERTEXT_BYTES: u64 = 4096
 const MAILBOX_RING_SIZE: u64 = 64
@@ -192,6 +193,7 @@ entry post_sealed(mailbox_id: Hash, ciphertext: bytes, ttl_topos: u64) -> u64 {
     s.store(ckey, count + 1)
 
     fire_rpc_event(EV_SEALED_POSTED, [mailbox_id.to_hex(), slot.to_string(10u32)])
+    emit_event(EV_SEALED_POSTED, [mailbox_id, slot])
     return 0
 }
 
@@ -260,4 +262,12 @@ pub fn get_sealed(mailbox_id: Hash, slot: u64) -> (bytes, u64, bool) {
 // 17. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// 18. Interoperable SHA-256 digest of a sealed mailbox envelope (XELIS 1.26 built-in)
+pub fn get_sealed_digest(mailbox_id: Hash, ciphertext: bytes) -> Hash {
+    let payload: bytes = "XVCHAT2:SEALED:".to_bytes()
+    payload.extend(mailbox_id.to_bytes())
+    payload.extend(ciphertext)
+    return Hash::sha256(payload)
 }

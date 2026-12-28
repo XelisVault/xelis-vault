@@ -219,6 +219,24 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "permissionless fee forwarder: sends accrued XEL/xUSD fees (double-capped "
         "by uncommitted surplus above collateral & SP balances) only to FeeRouter"
     ),
+    ("VaultEngine", "on_oracle_cb"): (
+        "XELIS 1.26 V7 event callback strictly authenticated by "
+        "get_contract_caller() == ORACLE_KEY; soft-pauses borrows on feed CB trip "
+        "and self-renews only from isolated OPS_GAS_KEY"
+    ),
+    ("StakedOracle", "commit_price"): (
+        "active-provider-only blinded Hash::sha256 commitment submission "
+        "(accepts registered staked owner or delegated hot feeder)"
+    ),
+    ("FeeRouter", "on_fees_flushed"): (
+        "XELIS 1.26 V7 event callback strictly authenticated by "
+        "get_contract_caller() == VAULT_ENGINE_KEY || ORACLE_KEY; runs "
+        "do_distribute() and self-renews only from isolated OPS_GAS_KEY"
+    ),
+    ("FeeRouter", "schedule_distribute"): (
+        "permissionless block-end ScheduledExecution revenue splitter: only "
+        "distributes arrived unallocated fees; funds gas strictly from OPS_GAS_KEY"
+    ),
     ("VaultChat", "register_identity"): (
         "caller-scoped identity binding cryptographically authorized by "
         "native wallet Signature::verify(payload, caller.to_point()) bound "

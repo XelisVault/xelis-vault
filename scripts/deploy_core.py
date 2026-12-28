@@ -393,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_call("vault_set_fee_router", vault_c, VAULT_ENTRY_IDS["set_fee_router"], [val_hash(frt_c)])
     run_call("oracle_set_fee_router", orc_c, ORACLE_ENTRY_IDS["set_fee_router"], [val_hash(frt_c)])
+    run_call("fee_router_set_vault_engine", frt_c, FEE_ROUTER_ENTRY_IDS["set_vault_engine"], [val_hash(vault_c)])
     run_call("vlt_set_governance", vlt_c, VLT_ASSET_ENTRY_IDS["set_governance"], [val_hash(gov_c)])
     run_call("oracle_set_governance", orc_c, ORACLE_ENTRY_IDS["set_governance"], [val_hash(gov_c)])
     run_call("vault_set_governance", vault_c, VAULT_ENTRY_IDS["set_governance"], [val_hash(gov_c)])

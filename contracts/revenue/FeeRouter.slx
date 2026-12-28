@@ -21,32 +21,42 @@
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
-// ----------------------------------------------------------------------------
-//    0   constructor         1   only_gov            2   only_bootstrap
-//    3   checked_add         4   do_distribute       5   deposit_fees
-//    6   distribute          7   set_targets         8   set_governance
-//    9   lock_governance     10  gov_set_splits      11  gov_spend_treasury
-//    12  gov_deploy_buffer   13  gov_burn_vlt        14  gov_set_targets
-//    15  get_pots            16  get_splits          17  get_targets
-//    18  get_version
+//    0   constructor           1   only_gov              2   only_bootstrap
+//    3   checked_add           4   free_ops_xel          5   do_distribute
+//    6   on_fees_flushed       7   scheduled_distribute  8   deposit_fees
+//    9   distribute            10  fund_ops              11  set_vault_engine
+//    12  arm_fee_listeners     13  schedule_distribute   14  set_targets
+//    15  set_governance        16  lock_governance       17  gov_set_splits
+//    18  gov_spend_treasury    19  gov_deploy_buffer     20  gov_burn_vlt
+//    21  gov_set_targets       22  gov_set_vault_engine  23  gov_set_auto_dist
+//    24  get_ops_status        25  get_pots              26  get_splits
+//    27  get_targets           28  get_version
 // ============================================================================
 
-const VERSION: string = "FeeRouter v1.0.0"
+const VERSION: string = "FeeRouter v1.1.0"
 const BPS_SCALE: u128 = 10000u128
 
 const DEFAULT_STAKERS_BPS: u64 = 4500
 const DEFAULT_BUFFER_BPS: u64 = 2500
 const DEFAULT_ORACLE_BPS: u64 = 1500
 const DEFAULT_TREASURY_BPS: u64 = 1500
+const BLOCK_END_DIST_MAX_GAS: u64 = 300000
+const DIST_LISTENER_MAX_GAS: u64 = 300000
+const COST_EVENT_LISTENER_XEL: u64 = 50000
+const COST_SCHED_BLOCK_END_XEL: u64 = 5000
+const EV_SRC_FEES_FLUSHED: u64 = 11
 
 // Storage keys
 const ADMIN_KEY: string = "adm"
 const GOV_KEY: string = "gov"
 const GOV_LOCKED_KEY: string = "glk"
 const ORACLE_KEY: string = "orc"
+const VAULT_ENGINE_KEY: string = "vle"
 const XEL_ASSET_KEY: string = "xa"
 const XUSD_ASSET_KEY: string = "xua"
 const VLT_ASSET_KEY: string = "vlt"
+const OPS_GAS_KEY: string = "opg"
+const AUTO_DIST_KEY: string = "adi"
 
 const SPLIT_STAKERS_KEY: string = "sst"
 const SPLIT_BUFFER_KEY: string = "sbf"
@@ -64,7 +74,7 @@ const PEND_ORC_XEL_KEY: string = "pox"
 const TOT_DIST_XEL_KEY: string = "dx"
 const TOT_DIST_XUSD_KEY: string = "du"
 
-// RPC Events
+// RPC Events (+ native V7 emit_event on core lifecycle transitions)
 const EV_DISTRIBUTED: u64 = 1
 const EV_SPLITS_SET: u64 = 2
 const EV_TREASURY_SPENT: u64 = 3
@@ -72,6 +82,7 @@ const EV_BUFFER_DEPLOYED: u64 = 4
 const EV_VLT_BURNED: u64 = 5
 const EV_GOV_SET: u64 = 6
 const EV_GOV_LOCKED: u64 = 7
+const EV_OPS_FUNDED: u64 = 8
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -81,6 +92,8 @@ hook constructor() -> u64 {
     let deployer: Address = caller_opt.expect("guarded")
     s.store(ADMIN_KEY, deployer)
     s.store(GOV_LOCKED_KEY, false)
+    s.store(AUTO_DIST_KEY, true)
+    s.store(OPS_GAS_KEY, 0u64)
     s.store(XEL_ASSET_KEY, get_xelis_asset())
     s.store(SPLIT_STAKERS_KEY, DEFAULT_STAKERS_BPS)
     s.store(SPLIT_BUFFER_KEY, DEFAULT_BUFFER_BPS)
@@ -141,6 +154,19 @@ fn checked_add(a: u64, b: u64) -> u64 {
 }
 
 // 4. Split newly arrived XEL & xUSD balances and forward to Governance & StakedOracle
+fn free_ops_xel() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let bal: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let locked: u64 = checked_add(
+        checked_add(s.load(BUF_XEL_KEY).unwrap_or(0), s.load(TRS_XEL_KEY).unwrap_or(0)),
+        checked_add(s.load(PEND_STK_XEL_KEY).unwrap_or(0), s.load(PEND_ORC_XEL_KEY).unwrap_or(0))
+    )
+    let avail: u64 = bal > locked ? bal - locked : 0
+    let ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+    return ops < avail ? ops : avail
+}
+
 fn do_distribute() -> (u64, u64) {
     let s: Storage = Storage::new()
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
@@ -152,12 +178,13 @@ fn do_distribute() -> (u64, u64) {
     let gov_opt: optional<Hash> = s.load(GOV_KEY)
     let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
 
-    // --- XEL distribution ---
+    // --- XEL distribution (strictly excludes OPS_GAS_KEY buffer) ---
     let bx: u64 = s.load(BUF_XEL_KEY).unwrap_or(0)
     let tx: u64 = s.load(TRS_XEL_KEY).unwrap_or(0)
     let psx: u64 = s.load(PEND_STK_XEL_KEY).unwrap_or(0)
     let pox: u64 = s.load(PEND_ORC_XEL_KEY).unwrap_or(0)
-    let res_x: u64 = checked_add(checked_add(bx, tx), checked_add(psx, pox))
+    let opg: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+    let res_x: u64 = checked_add(checked_add(checked_add(bx, tx), checked_add(psx, pox)), opg)
     let bal_x: u64 = get_balance_for_asset(xel).unwrap_or(0)
     let new_x: u64 = bal_x > res_x ? bal_x - res_x : 0
 
@@ -236,8 +263,44 @@ fn do_distribute() -> (u64, u64) {
 
     if new_x > 0 || new_u > 0 || sent_sx > 0 || sent_ox > 0 {
         fire_rpc_event(EV_DISTRIBUTED, [new_x.to_string(10u32), new_u.to_string(10u32), sent_sx.to_string(10u32), sent_ox.to_string(10u32)])
+        emit_event(EV_DISTRIBUTED, [new_x, new_u, sent_sx, sent_ox])
     }
     return (new_x, new_u)
+}
+
+// V7 event callback: auto-distributes flushed fees and self-renews using OPS_GAS_KEY
+pub fn on_fees_flushed(xel_amt: u64, xusd_amt: u64) -> u64 {
+    let cc_opt: optional<Hash> = get_contract_caller()
+    require(cc_opt.is_some(), "nocaller")
+    let cc: Hash = cc_opt.expect("guarded")
+    let s: Storage = Storage::new()
+    let v_opt: optional<Hash> = s.load(VAULT_ENGINE_KEY)
+    let o_opt: optional<Hash> = s.load(ORACLE_KEY)
+    let from_vault: bool = v_opt.is_some() && cc == v_opt.expect("guarded")
+    let from_oracle: bool = o_opt.is_some() && cc == o_opt.expect("guarded")
+    require(from_vault || from_oracle, "notauth")
+    if xel_amt > 0 || xusd_amt > 0 {
+        let (unused_x, unused_u) = do_distribute()
+        if unused_x == 0 && unused_u == 0 { }
+    }
+    if free_ops_xel() >= checked_add(COST_EVENT_LISTENER_XEL, 10000) {
+        let c_opt: optional<Contract> = Contract::new(cc)
+        if c_opt.is_some() {
+            let ok: bool = c_opt.expect("guarded").listen_event(EV_SRC_FEES_FLUSHED, on_fees_flushed, DIST_LISTENER_MAX_GAS)
+            if ok {
+                let cur_ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+                s.store(OPS_GAS_KEY, cur_ops >= COST_EVENT_LISTENER_XEL ? cur_ops - COST_EVENT_LISTENER_XEL : 0)
+            }
+        }
+    }
+    return 0
+}
+
+// ScheduledExecution callback for 10x cheaper block-end distribution
+pub fn scheduled_distribute(tag: u64) -> u64 {
+    let (unused_x, unused_u) = do_distribute()
+    if tag == 0 && unused_x == 0 && unused_u == 0 { }
+    return 0
 }
 
 // 5. Deposit protocol revenue (XEL and/or xUSD) and distribute immediately
@@ -260,6 +323,68 @@ entry deposit_fees() -> u64 {
 entry distribute() -> u64 {
     let (unused_x, unused_u) = do_distribute()
     if unused_x == 0 && unused_u == 0 { }
+    return 0
+}
+
+// Dedicated XEL gas buffer for V7 auto-listeners & block-end scheduling (never split as revenue)
+entry fund_ops() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    require(dep > 0, "nodep")
+    s.store(OPS_GAS_KEY, checked_add(s.load(OPS_GAS_KEY).unwrap_or(0), dep))
+    fire_rpc_event(EV_OPS_FUNDED, [dep.to_string(10u32)])
+    return 0
+}
+
+// Set VaultEngine contract hash (bootstrap only)
+entry set_vault_engine(vault: Hash) -> u64 {
+    only_bootstrap()
+    require(vault != Hash::zero(), "badvault")
+    Storage::new().store(VAULT_ENGINE_KEY, vault)
+    return 0
+}
+
+// Permissionless arming of V7 EV_FEES_FLUSHED listeners on VaultEngine & StakedOracle
+entry arm_fee_listeners() -> u64 {
+    let s: Storage = Storage::new()
+    let v_opt: optional<Hash> = s.load(VAULT_ENGINE_KEY)
+    let o_opt: optional<Hash> = s.load(ORACLE_KEY)
+    let armed: bool = false
+    if v_opt.is_some() {
+        let vc_opt: optional<Contract> = Contract::new(v_opt.expect("guarded"))
+        if vc_opt.is_some() {
+            if vc_opt.expect("guarded").listen_event(EV_SRC_FEES_FLUSHED, on_fees_flushed, DIST_LISTENER_MAX_GAS) { armed = true }
+        }
+    }
+    if o_opt.is_some() {
+        let oc_opt: optional<Contract> = Contract::new(o_opt.expect("guarded"))
+        if oc_opt.is_some() {
+            if oc_opt.expect("guarded").listen_event(EV_SRC_FEES_FLUSHED, on_fees_flushed, DIST_LISTENER_MAX_GAS) { armed = true }
+        }
+    }
+    require(armed, "armfail")
+    return 0
+}
+
+// Optional permissionless block-end distribution scheduler (10x cheaper than future topoheight)
+entry schedule_distribute() -> u64 {
+    let s: Storage = Storage::new()
+    let auto_dist: bool = s.load(AUTO_DIST_KEY).unwrap_or(true)
+    require(auto_dist, "disabled")
+    require(ScheduledExecution::get_pending(null).is_none(), "pending")
+    let needed: u64 = checked_add(BLOCK_END_DIST_MAX_GAS, checked_add(COST_SCHED_BLOCK_END_XEL, 10000))
+    require(free_ops_xel() >= needed, "lowops")
+    let se_opt: optional<ScheduledExecution> = ScheduledExecution::new_at_block_end(
+        scheduled_distribute,
+        [0u64],
+        BLOCK_END_DIST_MAX_GAS,
+        true
+    )
+    require(se_opt.is_some(), "schedfail")
+    let cur_ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+    let deduct: u64 = needed < cur_ops ? needed : cur_ops
+    s.store(OPS_GAS_KEY, cur_ops - deduct)
     return 0
 }
 
@@ -290,6 +415,7 @@ entry lock_governance() -> u64 {
     s.store(GOV_LOCKED_KEY, true)
     s.delete(ADMIN_KEY)
     fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    emit_event(EV_GOV_LOCKED, [1u64])
     return 0
 }
 
@@ -370,6 +496,7 @@ pub fn gov_burn_vlt(amount: u64) -> u64 {
     let ok: bool = burn(amount, vlt)
     require(ok, "burnfail")
     fire_rpc_event(EV_VLT_BURNED, [amount.to_string(10u32)])
+    emit_event(EV_VLT_BURNED, [amount])
     return 0
 }
 
@@ -381,6 +508,32 @@ pub fn gov_set_targets(oracle: Hash, xusd: Hash, vlt: Hash) -> u64 {
     if xusd != Hash::zero() { s.store(XUSD_ASSET_KEY, xusd) }
     if vlt != Hash::zero() { s.store(VLT_ASSET_KEY, vlt) }
     return 0
+}
+
+// Governance: update VaultEngine emitter hash (ACT_HASH)
+pub fn gov_set_vault_engine(vault: Hash) -> u64 {
+    only_gov()
+    require(vault != Hash::zero(), "badvault")
+    Storage::new().store(VAULT_ENGINE_KEY, vault)
+    return 0
+}
+
+// Governance: toggle block-end auto-distribution (ACT_BOOL)
+pub fn gov_set_auto_dist(enabled: bool) -> u64 {
+    only_gov()
+    Storage::new().store(AUTO_DIST_KEY, enabled)
+    return 0
+}
+
+// Read V7 ops gas buffer and auto-distribution config
+pub fn get_ops_status() -> (u64, bool, string) {
+    let s: Storage = Storage::new()
+    let v_opt: optional<Hash> = s.load(VAULT_ENGINE_KEY)
+    return (
+        s.load(OPS_GAS_KEY).unwrap_or(0),
+        s.load(AUTO_DIST_KEY).unwrap_or(true),
+        v_opt.is_some() ? v_opt.expect("guarded").to_hex() : ""
+    )
 }
 
 // 15. Read all accounting pots & cumulative totals

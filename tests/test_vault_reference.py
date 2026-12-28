@@ -314,7 +314,7 @@ def test_fuzz_supply_conservation_never_breaks():
 def test_vault_v5_contract_security_markers_and_abi():
     raw = open(CONTRACT_PATH, encoding="utf-8").read()
     code = "\n".join(line.split("//")[0] for line in raw.splitlines())
-    assert 'VERSION: string = "VaultEngine v5.0.0"' in code
+    assert 'VERSION: string = "VaultEngine v5.1.0"' in code
     assert "GRACE_TOPOS" not in code
     assert "fire_rpc_event(" in code
     assert "get_contract_caller()" in code

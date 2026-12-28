@@ -31,31 +31,32 @@
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
-// ----------------------------------------------------------------------------
-//    0   constructor                 1   only_gov                    2   only_bootstrap
-//    3   enter_guard                 4   exit_guard                  5   checked_add
-//    6   ceil_div_u128               7   mul_div_u128                8   vault_key
-//    9   sp_snap_key                 10  sp_user_key                 11  cr_key
-//    12  read_xel_price              13  update_fee_index            14  current_base_rate_bps
-//    15  debt_of_shares              16  shares_for_amount           17  split_payment
-//    18  cr_bps                      19  coll_per_share              20  is_recovery_mode
-//    21  settle_redistribution       22  preview_vault               23  reindex_vault
-//    24  remove_index                25  sp_compounded_deposit       26  sp_calc_gains
-//    27  sp_credit_xusd_yield        28  sp_credit_liquidation       29  sp_settle_user
-//    30  init_xusd                   31  set_oracle                  32  set_fee_router
-//    33  set_governance              34  lock_governance             35  open_vault
-//    36  add_collateral              37  borrow                      38  repay
-//    39  withdraw_collateral         40  sp_deposit                  41  sp_withdraw
-//    42  sp_claim                    43  liquidate                   44  liquidate_direct
-//    45  redeem                      46  claim_shutdown_xusd         47  claim_shutdown_collateral
-//    48  flush_fees                  49  gov_set_params              50  gov_set_risk_caps
-//    51  gov_set_paused              52  gov_set_oracle              53  gov_set_fee_router
-//    54  gov_trigger_shutdown        55  get_vault                   56  get_sp_position
-//    57  get_health_bps              58  get_stats                   59  get_config
-//    60  get_version
+//    0   constructor                1   only_gov                   2   only_bootstrap
+//    3   enter_guard                4   exit_guard                 5   checked_add
+//    6   ceil_div_u128              7   mul_div_u128               8   vault_key
+//    9   sp_snap_key                10  sp_user_key                11  cr_key
+//    12  read_xel_price             13  update_fee_index           14  current_base_rate_bps
+//    15  debt_of_shares             16  shares_for_amount          17  split_payment
+//    18  cr_bps                     19  coll_per_share             20  is_recovery_mode
+//    21  settle_redistribution      22  preview_vault              23  reindex_vault
+//    24  remove_index               25  sp_compounded_deposit      26  sp_calc_gains
+//    27  sp_credit_xusd_yield       28  sp_credit_liquidation      29  sp_settle_user
+//    30  init_xusd                  31  set_oracle                 32  set_fee_router
+//    33  set_governance             34  lock_governance            35  open_vault
+//    36  add_collateral             37  borrow                     38  repay
+//    39  withdraw_collateral        40  sp_deposit                 41  sp_withdraw
+//    42  sp_claim                   43  liquidate                  44  liquidate_direct
+//    45  redeem                     46  claim_shutdown_xusd        47  claim_shutdown_collateral
+//    48  flush_fees                 49  free_ops_xel               50  on_oracle_cb
+//    51  fund_ops                   52  arm_oracle_listener        53  gov_set_borrow_paused
+//    54  gov_set_params             55  gov_set_risk_caps          56  gov_set_paused
+//    57  gov_set_oracle             58  gov_set_fee_router         59  gov_trigger_shutdown
+//    60  get_vault                  61  get_sp_position            62  get_health_bps
+//    63  get_stats                  64  get_config                 65  get_version
+//    66  get_ops_status
 // ============================================================================
 
-const VERSION: string = "VaultEngine v5.0.0"
+const VERSION: string = "VaultEngine v5.1.0"
 
 const PRICE_DECIMALS: u128 = 100000000u128
 const FEE_SCALE: u128 = 1000000000000u128
@@ -158,6 +159,12 @@ const EV_SHUTDOWN: u64 = 14
 const EV_SHUTDOWN_CLAIM: u64 = 15
 const EV_GOV_SET: u64 = 16
 const EV_GOV_LOCKED: u64 = 17
+const BORROW_PAUSED_KEY: string = "bpz"
+const OPS_GAS_KEY: string = "opg"
+const ORACLE_EV_CB_TRIPPED: u64 = 8
+const CB_LISTENER_MAX_GAS: u64 = 200000
+const COST_EVENT_LISTENER_XEL: u64 = 50000
+const EV_OPS_FUNDED: u64 = 18
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -172,6 +179,8 @@ hook constructor() -> u64 {
     s.store(XEL_ASSET_KEY, get_xelis_asset())
     s.store(ORACLE_FEED_KEY, 0u64)
     s.store(PAUSED_KEY, false)
+    s.store(BORROW_PAUSED_KEY, false)
+    s.store(OPS_GAS_KEY, 0u64)
     s.store(SHUTDOWN_KEY, false)
     s.store(SHUTDOWN_PRICE_KEY, 0u64)
     s.store(SHUTDOWN_SUPPLY_KEY, 0u64)
@@ -740,6 +749,7 @@ entry borrow(vid: u64, amount: u64) -> u64 {
     let s: Storage = Storage::new()
     require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
     require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(s.load(BORROW_PAUSED_KEY).unwrap_or(false) == false, "borrow_paused")
     require(amount > 0, "badamt")
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
     require(xusd_opt.is_some(), "noxusd")
@@ -1128,6 +1138,7 @@ entry liquidate(vid: u64) -> u64 {
         require(ok_tip, "txfail")
     }
     fire_rpc_event(EV_LIQUIDATED, [vid.to_string(10u32), debt.to_string(10u32), sp_offset.to_string(10u32), rem_debt.to_string(10u32), tip.to_string(10u32)])
+    emit_event(EV_LIQUIDATED, [vid, debt, sp_offset, rem_debt])
     exit_guard()
     return 0
 }
@@ -1375,6 +1386,7 @@ entry redeem(min_xel_out: u64) -> u64 {
         require(ok_ref, "txfail")
     }
     fire_rpc_event(EV_REDEEMED, [total_redeemed.to_string(10u32), net_xel.to_string(10u32), eff_fee_bps.to_string(10u32)])
+    emit_event(EV_REDEEMED, [total_redeemed, net_xel, eff_fee_bps])
     exit_guard()
     return 0
 }
@@ -1470,7 +1482,10 @@ entry flush_fees() -> u64 {
     let sent_xel: u64 = 0
     if fx > 0 {
         let xel_bal: u64 = get_balance_for_asset(xel).unwrap_or(0)
-        let xel_res: u64 = checked_add(s.load(TOTAL_COLL_KEY).unwrap_or(0), s.load(SP_XEL_REWARDS_KEY).unwrap_or(0))
+        let xel_res: u64 = checked_add(
+            checked_add(s.load(TOTAL_COLL_KEY).unwrap_or(0), s.load(SP_XEL_REWARDS_KEY).unwrap_or(0)),
+            s.load(OPS_GAS_KEY).unwrap_or(0)
+        )
         let avail_x: u64 = xel_bal > xel_res ? xel_bal - xel_res : 0
         sent_xel = fx < avail_x ? fx : avail_x
         if sent_xel > 0 {
@@ -1498,6 +1513,81 @@ entry flush_fees() -> u64 {
 
     require(sent_xel > 0 || sent_xusd > 0, "nofees")
     fire_rpc_event(EV_FEES_FLUSHED, [router.to_hex(), sent_xel.to_string(10u32), sent_xusd.to_string(10u32)])
+    emit_event(EV_FEES_FLUSHED, [sent_xel, sent_xusd])
+    return 0
+}
+
+// Helper: available dedicated ops gas XEL (NEVER touches collateral, SP rewards, or protocol fees)
+fn free_ops_xel() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let bal: u64 = get_balance_for_asset(xel).unwrap_or(0)
+    let locked: u64 = checked_add(
+        checked_add(s.load(TOTAL_COLL_KEY).unwrap_or(0), s.load(SP_XEL_REWARDS_KEY).unwrap_or(0)),
+        s.load(FEES_XEL_KEY).unwrap_or(0)
+    )
+    let avail: u64 = bal > locked ? bal - locked : 0
+    let ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+    return ops < avail ? ops : avail
+}
+
+// V7 event callback: auto soft-pauses new borrows on oracle CB trip & self-renews listener
+pub fn on_oracle_cb(feed_id: u64, cycle: u64, jump_bps: u64) -> u64 {
+    let cc_opt: optional<Hash> = get_contract_caller()
+    require(cc_opt.is_some(), "nocaller")
+    let cc: Hash = cc_opt.expect("guarded")
+    let s: Storage = Storage::new()
+    let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
+    require(orc_opt.is_some(), "nooracle")
+    let orc: Hash = orc_opt.expect("guarded")
+    require(cc == orc, "notauth")
+    if feed_id == s.load(ORACLE_FEED_KEY).unwrap_or(0) {
+        s.store(BORROW_PAUSED_KEY, true)
+        fire_rpc_event(EV_PAUSED, ["borrow_cb_auto", cycle.to_string(10u32), jump_bps.to_string(10u32)])
+        emit_event(EV_PAUSED, [1u64, feed_id])
+    }
+    if free_ops_xel() >= checked_add(COST_EVENT_LISTENER_XEL, 10000) {
+        let c_opt: optional<Contract> = Contract::new(orc)
+        if c_opt.is_some() {
+            let ok: bool = c_opt.expect("guarded").listen_event(ORACLE_EV_CB_TRIPPED, on_oracle_cb, CB_LISTENER_MAX_GAS)
+            if ok {
+                let cur_ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
+                s.store(OPS_GAS_KEY, cur_ops >= COST_EVENT_LISTENER_XEL ? cur_ops - COST_EVENT_LISTENER_XEL : 0)
+            }
+        }
+    }
+    return 0
+}
+
+// Deposit dedicated XEL gas buffer for autonomous V7 oracle CB listener self-renewal
+entry fund_ops() -> u64 {
+    let s: Storage = Storage::new()
+    let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
+    let dep: u64 = get_deposit_for_asset(xel).unwrap_or(0)
+    require(dep > 0, "nodep")
+    s.store(OPS_GAS_KEY, checked_add(s.load(OPS_GAS_KEY).unwrap_or(0), dep))
+    fire_rpc_event(EV_OPS_FUNDED, [dep.to_string(10u32)])
+    return 0
+}
+
+// Permissionless trigger to arm VaultEngine's V7 CB listener on StakedOracle (caller pays gas)
+entry arm_oracle_listener() -> u64 {
+    let s: Storage = Storage::new()
+    let orc_opt: optional<Hash> = s.load(ORACLE_KEY)
+    require(orc_opt.is_some(), "nooracle")
+    let c_opt: optional<Contract> = Contract::new(orc_opt.expect("guarded"))
+    require(c_opt.is_some(), "nooracle")
+    let ok: bool = c_opt.expect("guarded").listen_event(ORACLE_EV_CB_TRIPPED, on_oracle_cb, CB_LISTENER_MAX_GAS)
+    require(ok, "armfail")
+    return 0
+}
+
+// Governance: clear or set soft borrow pause (ACT_BOOL)
+pub fn gov_set_borrow_paused(paused: bool) -> u64 {
+    only_gov()
+    Storage::new().store(BORROW_PAUSED_KEY, paused)
+    fire_rpc_event(EV_PAUSED, [paused ? "borrow_true" : "borrow_false"])
+    emit_event(EV_PAUSED, [paused ? 1u64 : 0u64, 0u64])
     return 0
 }
 
@@ -1606,6 +1696,7 @@ pub fn gov_trigger_shutdown(fallback_price: u64) -> u64 {
     s.store(SHUTDOWN_PRICE_KEY, locked_price)
     s.store(SHUTDOWN_SUPPLY_KEY, sh_supply)
     fire_rpc_event(EV_SHUTDOWN, [locked_price.to_string(10u32), sh_supply.to_string(10u32)])
+    emit_event(EV_SHUTDOWN, [locked_price, sh_supply])
     return 0
 }
 
@@ -1692,4 +1783,13 @@ pub fn get_config() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, bool, 
 // 60. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// 61. Read V7 autonomous listener ops gas buffer and borrow soft-pause state
+pub fn get_ops_status() -> (u64, bool) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(OPS_GAS_KEY).unwrap_or(0),
+        s.load(BORROW_PAUSED_KEY).unwrap_or(false)
+    )
 }

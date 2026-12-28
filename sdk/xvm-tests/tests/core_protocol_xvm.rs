@@ -344,30 +344,30 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                     call_entry(&h_vlt, 13, &team, vec![ov_u64(0)], vec![]), // claim before cliff
                     call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&deployer), ov_u64(1)], vec![]), // release post-finalize
                     // Governance setup: assets + 3 guardians + quorum 2/3
-                    call_entry(&h_gov, 29, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&xusd_asset)], vec![]),
-                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(1), ov_addr(&bob), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
-                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(0)], vec![]),
-                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(1), ov_addr(&carol), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
-                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(1)], vec![]),
-                    call_entry(&h_gov, 26, &deployer, vec![ov_u8(3), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(2)], vec![]),
-                    call_entry(&h_gov, 28, &deployer, vec![ov_u64(2)], vec![]),
+                    call_entry(&h_gov, 32, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&xusd_asset)], vec![]),
+                    call_entry(&h_gov, 29, &deployer, vec![ov_u8(1), ov_addr(&bob), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 31, &deployer, vec![ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 29, &deployer, vec![ov_u8(1), ov_addr(&carol), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 31, &deployer, vec![ov_u64(1)], vec![]),
+                    call_entry(&h_gov, 29, &deployer, vec![ov_u8(3), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(2)], vec![]),
+                    call_entry(&h_gov, 31, &deployer, vec![ov_u64(2)], vec![]),
                     // Stake VLT
                     call_entry(&h_gov, 16, &alice, vec![ov_u64(6_307_200)], vec![(vlt_asset.clone(), 2_000_000 * ONE)]),
                     call_entry(&h_gov, 16, &bob, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 1_000_000 * ONE)]),
                     // Wire FeeRouter
-                    call_entry(&h_fr, 7, &deployer, vec![ov_hash(&h_orc), ov_hash(&xusd_asset), ov_hash(&vlt_asset)], vec![]),
-                    call_entry(&h_fr, 8, &deployer, vec![ov_hash(&h_gov)], vec![]),
-                    call_entry(&h_fr, 9, &deployer, vec![], vec![]),
+                    call_entry(&h_fr, 14, &deployer, vec![ov_hash(&h_orc), ov_hash(&xusd_asset), ov_hash(&vlt_asset)], vec![]),
+                    call_entry(&h_fr, 15, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_fr, 16, &deployer, vec![], vec![]),
                     // Wire StakedOracle
-                    call_entry(&h_orc, 27, &deployer, vec![ov_str("XEL/USD"), ov_u64(1_000_000), ov_u64(10_000_000_000), ov_u64(360)], vec![]),
-                    call_entry(&h_orc, 29, &deployer, vec![ov_hash(&h_fr)], vec![]),
-                    call_entry(&h_orc, 25, &deployer, vec![ov_hash(&h_gov)], vec![]),
-                    call_entry(&h_orc, 26, &deployer, vec![], vec![]),
+                    call_entry(&h_orc, 32, &deployer, vec![ov_str("XEL/USD"), ov_u64(1_000_000), ov_u64(10_000_000_000), ov_u64(360)], vec![]),
+                    call_entry(&h_orc, 34, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                    call_entry(&h_orc, 30, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_orc, 31, &deployer, vec![], vec![]),
                     // Providers with separate cold owner / hot feeder + Sybil re-register
-                    call_entry(&h_orc, 13, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 100 * ONE)]),
-                    call_entry(&h_orc, 13, &bob, vec![ov_addr(&f2)], vec![(XELIS_ASSET, 100 * ONE)]),
-                    call_entry(&h_orc, 13, &carol, vec![ov_addr(&f3)], vec![(XELIS_ASSET, 100 * ONE)]),
-                    call_entry(&h_orc, 13, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 1 * ONE)]),
+                    call_entry(&h_orc, 15, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 15, &bob, vec![ov_addr(&f2)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 15, &carol, vec![ov_addr(&f3)], vec![(XELIS_ASSET, 100 * ONE)]),
+                    call_entry(&h_orc, 15, &alice, vec![ov_addr(&f1)], vec![(XELIS_ASSET, 1 * ONE)]),
                     // Wire VaultEngine & lock governance
                     call_entry(&h_ve, 31, &deployer, vec![ov_hash(&h_orc), ov_u64(0)], vec![]),
                     call_entry(&h_ve, 32, &deployer, vec![ov_hash(&h_fr)], vec![]),
@@ -375,11 +375,11 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                     call_entry(&h_ve, 34, &deployer, vec![], vec![]),
                     // Submit cycle 4 (101 / 24 = 4; closes at topo 120) in STRICTLY DESCENDING order
                     // ($1.01, $1.00, $0.50) to stress-test bubble-sort ArrayCall non-aliasing on real XVM.
-                    call_entry(&h_orc, 20, &f1, vec![ov_u64(0), ov_u64(101_000_000)], vec![]),
-                    call_entry(&h_orc, 20, &f2, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
-                    call_entry(&h_orc, 20, &f3, vec![ov_u64(0), ov_u64(50_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &f1, vec![ov_u64(0), ov_u64(101_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &f2, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &f3, vec![ov_u64(0), ov_u64(50_000_000)], vec![]),
                     // Open-cycle aggregation must revert
-                    call_entry(&h_orc, 21, &carol, vec![ov_u64(0), ov_u64(4)], vec![]),
+                    call_entry(&h_orc, 26, &carol, vec![ov_u64(0), ov_u64(4)], vec![]),
                 ],
             },
             PlaybookBlock { topoheight: 121, height: None, timestamp: None, calls: vec![] },
@@ -408,7 +408,7 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
     assert_err(&out2.report, 101, 8, "ADV VLTAsset.release post-finalize", "sealed");
     assert_err(&out2.report, 101, 36, "ADV Oracle.aggregate open cycle", "open_cyc");
 
-    // Adversarial: EOA deployer cannot invoke non-entry pub fn gov_set_paused (chunk 51)
+    // Adversarial: EOA deployer cannot invoke non-entry pub fn gov_set_paused (chunk 56)
     let pb_non_entry = Playbook {
         contracts: contracts_bundle(),
         scheduled_executions: false,
@@ -416,12 +416,12 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
             topoheight: 122,
             height: None,
             timestamp: None,
-            calls: vec![call_entry(&h_ve, 51, &deployer, vec![ov_bool(true)], vec![])],
+            calls: vec![call_entry(&h_ve, 56, &deployer, vec![ov_bool(true)], vec![])],
         }],
     };
     let ne_err = match pb_non_entry.execute(out2.storage.clone()).await {
         Err(e) => e,
-        Ok(_) => panic!("EOA must not invoke pub fn chunk 51"),
+        Ok(_) => panic!("EOA must not invoke pub fn chunk 56"),
     };
     assert!(format!("{ne_err:#}").contains("not an entry chunk"), "unexpected err: {ne_err:#}");
     println!("  REJ  ADV EOA VE.gov_set_paused (not an entry chunk)");
@@ -459,9 +459,9 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                 height: None,
                 timestamp: None,
                 calls: vec![
-                    call_entry(&h_orc, 22, &alice, vec![], vec![]), // claim_rewards
-                    call_entry(&h_orc, 24, &deployer, vec![], vec![]), // flush_fees
-                    call_entry(&h_fr, 6, &deployer, vec![], vec![]), // distribute
+                    call_entry(&h_orc, 27, &alice, vec![], vec![]), // claim_rewards
+                    call_entry(&h_orc, 29, &deployer, vec![], vec![]), // flush_fees
+                    call_entry(&h_fr, 9, &deployer, vec![], vec![]), // distribute
                     call_entry(&h_ve, 35, &alice, vec![], vec![(XELIS_ASSET, 500 * ONE)]), // vault #0
                     call_entry(&h_ve, 35, &bob, vec![], vec![(XELIS_ASSET, 201 * ONE)]), // vault #1 (>200% MCR w/ ceil rounding)
                     call_entry(&h_ve, 37, &alice, vec![ov_u64(0), ov_u64(100 * ONE)], vec![]),
@@ -469,7 +469,7 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                     call_entry(&h_ve, 40, &alice, vec![], vec![(xusd_asset.clone(), 100 * ONE)]), // sp_deposit
                     // Gov proposal #0: ACT_FOUR_U64 (7) -> VE.gov_set_risk_caps (50)
                     call_entry(&h_gov, 21, &alice, vec![
-                        ov_hash(&h_ve), ov_u16(50), ov_u8(7),
+                        ov_hash(&h_ve), ov_u16(55), ov_u8(7),
                         ov_u64(500_000 * ONE), ov_u64(50 * ONE), ov_u64(22_000), ov_u64(50),
                         ov_u64(0), ov_u64(0),
                         ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(false), ov_str(""),
@@ -479,17 +479,17 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                     call_entry(&h_gov, 16, &alice, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 100_000 * ONE)]),
                     call_entry(&h_gov, 22, &alice, vec![ov_u64(0), ov_bool(true)], vec![]),
                     // Adversarial: single guardian BOB cannot cancel #0
-                    call_entry(&h_gov, 25, &bob, vec![ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 28, &bob, vec![ov_u64(0)], vec![]),
                     // Proposal #1 cancelled by 2/3 guardian quorum
                     call_entry(&h_gov, 21, &alice, vec![
-                        ov_hash(&h_ve), ov_u16(51), ov_u8(1),
+                        ov_hash(&h_ve), ov_u16(56), ov_u8(1),
                         ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
                         ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(true), ov_str(""),
                         ov_u64(17_280), ov_str("Spam pause prop"),
                     ], vec![]),
-                    call_entry(&h_gov, 26, &bob, vec![ov_u8(5), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(1)], vec![]),
-                    call_entry(&h_gov, 27, &carol, vec![ov_u64(3)], vec![]),
-                    call_entry(&h_gov, 28, &carol, vec![ov_u64(3)], vec![]),
+                    call_entry(&h_gov, 29, &bob, vec![ov_u8(5), ov_addr(&deployer), ov_hash(&Hash::zero()), ov_u16(0), ov_u64(1)], vec![]),
+                    call_entry(&h_gov, 30, &carol, vec![ov_u64(3)], vec![]),
+                    call_entry(&h_gov, 31, &carol, vec![ov_u64(3)], vec![]),
                 ],
             },
             // Advance past voting period -> queue #0, submit extreme $0.40 jump to trip CB (+ propose CB recovery #2)
@@ -500,10 +500,10 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                 calls: vec![
                     call_entry(&h_gov, 23, &alice, vec![ov_u64(0)], vec![]), // queue #0
                     // Top up slashed CAROL (95 -> 105 XEL) and submit 3/3 extreme jump to trip CB ($1.00 -> $0.40)
-                    call_entry(&h_orc, 14, &carol, vec![], vec![(XELIS_ASSET, 10 * ONE)]),
-                    call_entry(&h_orc, 20, &f1, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
-                    call_entry(&h_orc, 20, &f2, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
-                    call_entry(&h_orc, 20, &f3, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                    call_entry(&h_orc, 16, &carol, vec![], vec![(XELIS_ASSET, 10 * ONE)]),
+                    call_entry(&h_orc, 23, &f1, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &f2, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &f3, vec![ov_u64(0), ov_u64(40_000_000)], vec![]),
                 ],
             },
             PlaybookBlock {
@@ -511,10 +511,10 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                 height: None,
                 timestamp: None,
                 calls: vec![
-                    call_entry(&h_orc, 21, &alice, vec![ov_u64(0), ov_u64(121_200 / 24)], vec![]), // trips CB!
+                    call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(121_200 / 24)], vec![]), // trips CB!
                     // Gov proposal #2: ACT_TWO_U64 (3) -> Oracle.gov_reset_cb_with_anchor (34) to $0.40
                     call_entry(&h_gov, 21, &alice, vec![
-                        ov_hash(&h_orc), ov_u16(34), ov_u8(3),
+                        ov_hash(&h_orc), ov_u16(39), ov_u8(3),
                         ov_u64(0), ov_u64(40_000_000), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
                         ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(false), ov_str(""),
                         ov_u64(17_280), ov_str("Reset CB to $0.40"),
@@ -523,7 +523,7 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                     // BOB repays 40 xUSD partially (burns ONLY principal, routes interest to SP + FEES_XUSD!)
                     call_entry(&h_ve, 38, &bob, vec![ov_u64(1)], vec![(xusd_asset.clone(), 40 * ONE)]),
                     call_entry(&h_ve, 48, &deployer, vec![], vec![]), // flush_fees
-                    call_entry(&h_fr, 6, &deployer, vec![], vec![]), // distribute
+                    call_entry(&h_fr, 9, &deployer, vec![], vec![]), // distribute
                     call_entry(&h_gov, 20, &alice, vec![], vec![]), // claim real yield XEL + xUSD!
                 ],
             },
@@ -533,7 +533,7 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                 height: None,
                 timestamp: None,
                 calls: vec![
-                    call_entry(&h_gov, 24, &alice, vec![ov_u64(0)], vec![]),
+                    call_entry(&h_gov, 25, &alice, vec![ov_u64(0)], vec![]),
                 ],
             },
             // Queue proposal #2 (CB reset) after voting period (121230 + 120960 = 242190)
@@ -551,7 +551,7 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
                 height: None,
                 timestamp: None,
                 calls: vec![
-                    call_entry(&h_gov, 24, &alice, vec![ov_u64(2)], vec![]),
+                    call_entry(&h_gov, 25, &alice, vec![ov_u64(2)], vec![]),
                     // Immortal-vault exploit test: BOB adds 1 atomic unit XEL to vid 1 (CR < 150% at $0.40)
                     call_entry(&h_ve, 36, &bob, vec![ov_u64(1)], vec![(XELIS_ASSET, 1)]),
                 ],
@@ -620,9 +620,9 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
             timestamp: None,
             calls: vec![
                 call_entry(&h_ve, 45, &bob, vec![ov_u64(40 * ONE)], vec![(xusd_asset.clone(), 20 * ONE)]), // redeem 20 xUSD
-                call_entry(&h_gov, 26, &bob, vec![ov_u8(8), ov_addr(&deployer), ov_hash(&h_ve), ov_u16(54), ov_u64(40_000_000)], vec![]),
-                call_entry(&h_gov, 27, &carol, vec![ov_u64(4)], vec![]),
-                call_entry(&h_gov, 28, &carol, vec![ov_u64(4)], vec![]),
+                call_entry(&h_gov, 29, &bob, vec![ov_u8(8), ov_addr(&deployer), ov_hash(&h_ve), ov_u16(59), ov_u64(40_000_000)], vec![]),
+                call_entry(&h_gov, 30, &carol, vec![ov_u64(4)], vec![]),
+                call_entry(&h_gov, 31, &carol, vec![ov_u64(4)], vec![]),
                 call_entry(&h_ve, 46, &bob, vec![], vec![(xusd_asset.clone(), 10 * ONE)]), // claim_shutdown_xusd
                 call_entry(&h_ve, 47, &alice, vec![ov_u64(0)], vec![]), // claim_shutdown_collateral
             ],
@@ -652,5 +652,142 @@ async fn full_core_protocol_lifecycle_and_adversarial_xvm() -> anyhow::Result<()
     let total_princ = get_u64(&final_s, &h_ve, "tpr");
     println!("  INV  live_xusd={live_xusd}, total_princ={total_princ}, sp_xel_left={}", get_u64(&final_s, &h_ve, "sxr"));
     println!("\nALL REAL XELIS XVM SCENARIOS & ADVERSARIAL CHECKS PASSED!");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn xelis_126_v7_events_commit_reveal_and_block_end_sched() -> anyhow::Result<()> {
+    use silex_cli::xelis_common::contract::vm::ExitValue;
+    let kp_dep = KeyPair::new();
+    let kp_a = KeyPair::new();
+    let kp_b = KeyPair::new();
+    let kp_c = KeyPair::new();
+    let deployer = addr(&kp_dep);
+    let alice = addr(&kp_a);
+    let bob = addr(&kp_b);
+    let carol = addr(&kp_c);
+
+    let h_orc = Hash::new([0x22; 32]);
+    let h_ve = Hash::new([0x33; 32]);
+    let h_fr = Hash::new([0x44; 32]);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 239,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    for a in [&deployer, &alice, &bob, &carol] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [(XELIS_ASSET, AccountBalance::Amount(1000 * ONE))].into(),
+            },
+        );
+    }
+    for (h, bal) in [(&h_orc, 5 * ONE), (&h_ve, 5 * ONE), (&h_fr, 2 * ONE)] {
+        storage.contracts.insert(h.clone(), ContractState {
+            balances: [(XELIS_ASSET, bal)].into(),
+            ..Default::default()
+        });
+    }
+
+    let make_contracts = || vec![
+        PlaybookContract { contract: h_orc.clone(), module: compile_file("contracts/oracle/StakedOracle.slx") },
+        PlaybookContract { contract: h_ve.clone(), module: compile_file("contracts/vault/VaultEngine.slx") },
+        PlaybookContract { contract: h_fr.clone(), module: compile_file("contracts/revenue/FeeRouter.slx") },
+    ];
+
+    // Setup + arm V7 FeeRouter & VaultEngine listeners + fund ops gas buffers
+    let pb = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: true,
+        blocks: vec![PlaybookBlock {
+            topoheight: 240, // cycle 10 (240 / 24 = 10)
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_orc, &deployer),
+                call_hook(&h_ve, &deployer),
+                call_hook(&h_fr, &deployer),
+                call_entry(&h_orc, 32, &deployer, vec![ov_str("XEL/USD"), ov_u64(1_000_000), ov_u64(10_000_000_000), ov_u64(360)], vec![]),
+                call_entry(&h_orc, 34, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                call_entry(&h_ve, 31, &deployer, vec![ov_hash(&h_orc), ov_u64(0)], vec![]),
+                call_entry(&h_ve, 32, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                call_entry(&h_fr, 11, &deployer, vec![ov_hash(&h_ve)], vec![]),
+                call_entry(&h_fr, 14, &deployer, vec![ov_hash(&h_orc), ov_hash(&Hash::zero()), ov_hash(&Hash::zero())], vec![]),
+                // Fund dedicated ops buffers (isolated from collateral / revenue)
+                call_entry(&h_ve, 51, &deployer, vec![], vec![(XELIS_ASSET, ONE)]),
+                call_entry(&h_fr, 10, &deployer, vec![], vec![(XELIS_ASSET, ONE)]),
+                // Arm V7 listeners!
+                call_entry(&h_ve, 52, &deployer, vec![], vec![]),
+                call_entry(&h_fr, 12, &deployer, vec![], vec![]),
+                // Register 3 oracle providers
+                call_entry(&h_orc, 15, &alice, vec![ov_addr(&alice)], vec![(XELIS_ASSET, 100 * ONE)]),
+                call_entry(&h_orc, 15, &bob, vec![ov_addr(&bob)], vec![(XELIS_ASSET, 100 * ONE)]),
+                call_entry(&h_orc, 15, &carol, vec![ov_addr(&carol)], vec![(XELIS_ASSET, 100 * ONE)]),
+                // Test FeeRouter block-end ScheduledExecution (10x cheaper)
+                call_entry(&h_fr, 13, &deployer, vec![], vec![]),
+            ],
+        }],
+    };
+    let out = pb.execute(storage).await?;
+    for i in 0..17 {
+        assert_ok(&out.report, 240, i, &format!("v7 setup #{i}"));
+    }
+    assert_eq!(get_u64(&out.storage, &h_ve, "opg"), ONE);
+    assert!(get_u64(&out.storage, &h_fr, "opg") < ONE);
+
+    // Cycle 10 ($2.00) -> auto-aggregates at topo 264; cycle 11 ($1.00 = -50%) -> trips CB at 289
+    // -> VaultEngine.on_oracle_cb MUST automatically soft-pause borrows (`bpz = true`)!
+    let pb2 = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![
+            PlaybookBlock {
+                topoheight: 241,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_orc, 23, &alice, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &bob, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &carol, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 265, // cycle 11
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(10)], vec![]), // agg cycle 10 = $2.00
+                    call_entry(&h_orc, 23, &alice, vec![ov_u64(0), ov_u64(100_000_000)], vec![]), // -50% jump!
+                    call_entry(&h_orc, 23, &bob, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &carol, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 289, // cycle 12
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(11)], vec![]), // trips CB -> fires V7 listener!
+                ],
+            },
+        ],
+    };
+    let out2 = pb2.execute(out.storage).await?;
+    assert_ok(&out2.report, 289, 0, "Oracle.agg trips CB & emits V7 event");
+    assert!(get_bool(&out2.storage, &h_orc, "f:0:cb"), "Oracle CB must trip");
+    assert!(get_bool(&out2.storage, &h_ve, "bpz"), "VaultEngine MUST auto soft-pause borrows via V7 listen_event!");
+    println!("  OK   XELIS 1.26 V7 autonomous CB listener auto-paused VaultEngine borrows!");
+    let _ = ExitValue::ExitCode(0);
     Ok(())
 }

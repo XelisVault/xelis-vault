@@ -45,11 +45,13 @@ GOV_ACTION_SIGNATURES = {
     ("contracts/oracle/StakedOracle.slx", "gov_add_feed"): ["string", "u64", "u64", "u64"],
     ("contracts/oracle/StakedOracle.slx", "gov_set_feed_paused"): ["u64", "bool"],
     ("contracts/oracle/StakedOracle.slx", "gov_reset_cb_with_anchor"): ["u64", "u64"],
+    ("contracts/oracle/StakedOracle.slx", "gov_set_commit_mode"): ["bool"],
     ("contracts/oracle/StakedOracle.slx", "gov_set_fee_router"): ["Hash"],
     ("contracts/oracle/StakedOracle.slx", "gov_set_stake_asset"): ["Hash"],
     ("contracts/vault/VaultEngine.slx", "gov_set_params"): ["u64", "u64", "u64", "u64", "u64", "u64"],
     ("contracts/vault/VaultEngine.slx", "gov_set_risk_caps"): ["u64", "u64", "u64", "u64"],
     ("contracts/vault/VaultEngine.slx", "gov_set_paused"): ["bool"],
+    ("contracts/vault/VaultEngine.slx", "gov_set_borrow_paused"): ["bool"],
     ("contracts/vault/VaultEngine.slx", "gov_set_oracle"): ["Hash", "u64"],
     ("contracts/vault/VaultEngine.slx", "gov_set_fee_router"): ["Hash"],
     ("contracts/vault/VaultEngine.slx", "gov_trigger_shutdown"): ["u64"],
@@ -57,6 +59,8 @@ GOV_ACTION_SIGNATURES = {
     ("contracts/revenue/FeeRouter.slx", "gov_spend_treasury"): ["Address", "u64", "bool"],
     ("contracts/revenue/FeeRouter.slx", "gov_deploy_buffer"): ["Hash", "u64", "bool"],
     ("contracts/revenue/FeeRouter.slx", "gov_burn_vlt"): ["u64"],
+    ("contracts/revenue/FeeRouter.slx", "gov_set_vault_engine"): ["Hash"],
+    ("contracts/revenue/FeeRouter.slx", "gov_set_auto_dist"): ["bool"],
 }
 
 FAILS: list[str] = []

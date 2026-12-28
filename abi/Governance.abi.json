@@ -142,7 +142,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 24,
+      "entry_id": 25,
       "name": "execute_proposal",
       "outputs": "u64",
       "params": [
@@ -154,7 +154,19 @@
       "type": "entry"
     },
     {
-      "entry_id": 25,
+      "entry_id": 27,
+      "name": "schedule_execute_proposal",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pid",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 28,
       "name": "cancel_proposal",
       "outputs": "u64",
       "params": [
@@ -166,7 +178,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 26,
+      "entry_id": 29,
       "name": "propose_guardian_op",
       "outputs": "u64",
       "params": [
@@ -194,7 +206,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 27,
+      "entry_id": 30,
       "name": "confirm_guardian_op",
       "outputs": "u64",
       "params": [
@@ -206,7 +218,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 28,
+      "entry_id": 31,
       "name": "execute_guardian_op",
       "outputs": "u64",
       "params": [
@@ -218,7 +230,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 29,
+      "entry_id": 32,
       "name": "set_assets",
       "outputs": "u64",
       "params": [

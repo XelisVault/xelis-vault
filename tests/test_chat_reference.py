@@ -116,9 +116,10 @@ def test_chat_contract_zero_custody_and_security_properties():
     assert "get_contract_hash().to_bytes()" in code
     assert "transfer(" not in code  # zero custody!
     assert "get_deposit_for_asset" not in code  # zero custody!
-    assert 'VERSION: string = "VaultChat v2.0.1"' in code
+    assert 'VERSION: string = "VaultChat v2.1.0"' in code
     assert "fire_rpc_event(" in code
-    assert "emit_event(" not in code
+    assert "emit_event(EV_SEALED_POSTED" in code
+    assert "Hash::sha256(" in code
     assert "return next_ver" not in code
     assert "return slot" not in code
     abi = json.load(open(ABI_PATH, encoding="utf-8"))

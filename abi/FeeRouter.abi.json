@@ -1,21 +1,54 @@
 {
   "data": [
     {
-      "entry_id": 5,
+      "entry_id": 8,
       "name": "deposit_fees",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 6,
+      "entry_id": 9,
       "name": "distribute",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 7,
+      "entry_id": 10,
+      "name": "fund_ops",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "set_vault_engine",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vault",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "arm_fee_listeners",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "schedule_distribute",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
       "name": "set_targets",
       "outputs": "u64",
       "params": [
@@ -35,7 +68,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 8,
+      "entry_id": 15,
       "name": "set_governance",
       "outputs": "u64",
       "params": [
@@ -47,7 +80,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 9,
+      "entry_id": 16,
       "name": "lock_governance",
       "outputs": "u64",
       "params": [],

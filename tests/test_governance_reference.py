@@ -137,7 +137,7 @@ def test_checkpointed_mid_vote_stake_expired_boost_and_rewards():
 def test_contract_v3_security_markers_and_abi():
     raw = open(CONTRACT_PATH, encoding="utf-8").read()
     code = "\n".join(line.split("//")[0] for line in raw.splitlines())
-    assert 'VERSION: string = "Governance v3.0.0"' in code
+    assert 'VERSION: string = "Governance v3.1.0"' in code
     assert "fire_rpc_event(" in code
     assert "is_contract_callable(target, chunk)" in code
     assert "target != get_contract_hash()" in code

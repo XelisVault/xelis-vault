@@ -164,7 +164,7 @@ def test_sybil_slot_reuse_cold_hot_and_closed_cycle_rewards():
 def test_contract_v3_security_markers_and_abi():
     raw = open(CONTRACT_PATH, encoding="utf-8").read()
     code = "\n".join(line.split("//")[0] for line in raw.splitlines())
-    assert 'VERSION: string = "StakedOracle v3.0.0"' in code
+    assert 'VERSION: string = "StakedOracle v3.1.0"' in code
     assert "ScheduledExecution::new_at_topoheight" in code
     assert "MAX_UNBOND_TOPOS" in code and "MAX_CYCLE_TOPOS" in code
     assert "fire_rpc_event(" in code

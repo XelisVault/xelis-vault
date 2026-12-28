@@ -15,9 +15,11 @@ Security & operations:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import os
 import statistics
+import struct
 import sys
 import time
 from pathlib import Path
@@ -37,6 +39,15 @@ from xvault.protocol import (  # noqa: E402
     WalletClient,
     val_u64,
 )
+
+
+def compute_commit_hash(feed_id: int, cycle: int, price_u64: int, salt: bytes) -> str:
+    """Compute hex SHA-256 commitment matching StakedOracle v3.1.0 `commit_hash_bytes`."""
+    h = hashlib.sha256()
+    h.update(b"XV_ORC_V1:")
+    h.update(struct.pack(">QQQ", int(feed_id), int(cycle), int(price_u64)))
+    h.update(salt)
+    return h.hexdigest()
 
 
 def compute_consensus_price(

@@ -209,6 +209,20 @@
       "outputs": "u64",
       "params": [],
       "type": "entry"
+    },
+    {
+      "entry_id": 51,
+      "name": "fund_ops",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 52,
+      "name": "arm_oracle_listener",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
     }
   ],
   "internal_types": [],

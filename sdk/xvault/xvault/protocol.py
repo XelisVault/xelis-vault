@@ -305,22 +305,24 @@ VLT_ASSET_ENTRY_IDS = {
 
 ORACLE_CONTRACT = "StakedOracle"
 ORACLE_ENTRY_IDS = {
-    "register_provider": 13,
-    "add_stake": 14,
-    "set_feeder": 15,
-    "request_unstake": 16,
-    "withdraw_unstake": 17,
-    "remove_inactive_provider": 18,
-    "submit_price": 20,
-    "aggregate_feed": 21,
-    "claim_rewards": 22,
-    "fund_rewards": 23,
-    "flush_fees": 24,
-    "set_governance": 25,
-    "lock_governance": 26,
-    "add_feed": 27,
-    "set_stake_asset": 28,
-    "set_fee_router": 29,
+    "register_provider": 15,
+    "add_stake": 16,
+    "set_feeder": 17,
+    "request_unstake": 18,
+    "withdraw_unstake": 19,
+    "remove_inactive_provider": 20,
+    "submit_price": 23,
+    "commit_price": 24,
+    "reveal_price": 25,
+    "aggregate_feed": 26,
+    "claim_rewards": 27,
+    "fund_rewards": 28,
+    "flush_fees": 29,
+    "set_governance": 30,
+    "lock_governance": 31,
+    "add_feed": 32,
+    "set_stake_asset": 33,
+    "set_fee_router": 34,
 }
 
 VAULT_CONTRACT = "VaultEngine"
@@ -344,15 +346,21 @@ VAULT_ENTRY_IDS = {
     "claim_shutdown_xusd": 46,
     "claim_shutdown_collateral": 47,
     "flush_fees": 48,
+    "fund_ops": 51,
+    "arm_oracle_listener": 52,
 }
 
 FEE_ROUTER_CONTRACT = "FeeRouter"
 FEE_ROUTER_ENTRY_IDS = {
-    "deposit_fees": 5,
-    "distribute": 6,
-    "set_targets": 7,
-    "set_governance": 8,
-    "lock_governance": 9,
+    "deposit_fees": 8,
+    "distribute": 9,
+    "fund_ops": 10,
+    "set_vault_engine": 11,
+    "arm_fee_listeners": 12,
+    "schedule_distribute": 13,
+    "set_targets": 14,
+    "set_governance": 15,
+    "lock_governance": 16,
 }
 
 GOVERNANCE_CONTRACT = "Governance"
@@ -365,12 +373,13 @@ GOVERNANCE_ENTRY_IDS = {
     "propose": 21,
     "vote": 22,
     "queue_proposal": 23,
-    "execute_proposal": 24,
-    "cancel_proposal": 25,
-    "propose_guardian_op": 26,
-    "confirm_guardian_op": 27,
-    "execute_guardian_op": 28,
-    "set_assets": 29,
+    "execute_proposal": 25,
+    "schedule_execute_proposal": 27,
+    "cancel_proposal": 28,
+    "propose_guardian_op": 29,
+    "confirm_guardian_op": 30,
+    "execute_guardian_op": 31,
+    "set_assets": 32,
 }
 
 CHAT_CONTRACT = "VaultChat"
@@ -512,6 +521,56 @@ class DaemonClient:
             return res if isinstance(res, list) else None
         except RPCError:
             return None
+
+    def get_contract_scheduled_execution(self, contract: str,
+                                         execution_topoheight: int) -> Optional[dict]:
+        """XELIS 1.26.0+: fetch a specific contract's scheduled execution at topoheight."""
+        try:
+            res = self._call("get_contract_scheduled_execution", {
+                "contract": contract,
+                "execution_topoheight": int(execution_topoheight),
+            })
+            return res if isinstance(res, dict) else None
+        except RPCError:
+            return None
+
+    def get_contract_scheduled_executions_at_topoheight(self, topoheight: int) -> list:
+        """XELIS 1.26.0+: list all scheduled executions registered for a topoheight."""
+        try:
+            res = self._call("get_contract_scheduled_executions_at_topoheight", {
+                "topoheight": int(topoheight),
+            })
+            return res if isinstance(res, list) else []
+        except RPCError:
+            return []
+
+    def get_contracts_outputs(self, address: str, topoheight: int) -> Optional[dict]:
+        """XELIS 1.26.0+: fetch contract transfers and aggregated gas `refunds` map."""
+        try:
+            res = self._call("get_contracts_outputs", {
+                "address": address,
+                "topoheight": int(topoheight),
+            })
+            return res if isinstance(res, dict) else None
+        except RPCError:
+            return None
+
+    def simulate_contract_invoke(self, contract: str, entry_id: int,
+                                 params: Optional[list] = None,
+                                 deposits: Optional[dict] = None,
+                                 max_gas: int = INVOKE_GAS,
+                                 caller: Optional[str] = None) -> dict:
+        """XELIS 1.26.0+: simulate invoke_contract without writing chain state."""
+        payload: dict[str, Any] = {
+            "contract": contract,
+            "entry_id": int(entry_id),
+            "parameters": params or [],
+            "deposits": deposits or {},
+            "max_gas": int(max_gas),
+        }
+        if caller:
+            payload["caller"] = caller
+        return self._call("simulate_contract_invoke", payload)
 
 
 # ---------------------------------------------------------------------------

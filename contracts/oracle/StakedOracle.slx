@@ -36,25 +36,26 @@
 //
 // ----------------------------------------------------------------------------
 // CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
-// ----------------------------------------------------------------------------
 //    0   constructor               1   only_gov                  2   only_bootstrap
 //    3   checked_add               4   feed_key                  5   sub_key
-//    6   sub_flag_key              7   sched_flag_key            8   prov_idx_key
-//    9   free_xel_balance          10  update_twap               11  do_add_feed
-//    12  do_aggregate              13  register_provider         14  add_stake
-//    15  set_feeder                16  request_unstake           17  withdraw_unstake
-//    18  remove_inactive_provider  19  scheduled_aggregate       20  submit_price
-//    21  aggregate_feed            22  claim_rewards             23  fund_rewards
-//    24  flush_fees                25  set_governance            26  lock_governance
-//    27  add_feed                  28  set_stake_asset           29  set_fee_router
-//    30  gov_set_params            31  gov_set_cycle_and_reward  32  gov_add_feed
-//    33  gov_set_feed_paused       34  gov_reset_cb_with_anchor  35  gov_set_fee_router
-//    36  gov_set_stake_asset       37  get_price                 38  get_twap
-//    39  get_feed_info             40  get_provider_info         41  get_config
-//    42  get_version
+//    6   sub_flag_key              7   sched_flag_key            8   commit_key
+//    9   commit_hash_bytes         10  prov_idx_key              11  free_xel_balance
+//    12  update_twap               13  do_add_feed               14  do_aggregate
+//    15  register_provider         16  add_stake                 17  set_feeder
+//    18  request_unstake           19  withdraw_unstake          20  remove_inactive_provider
+//    21  scheduled_aggregate       22  try_schedule_agg          23  submit_price
+//    24  commit_price              25  reveal_price              26  aggregate_feed
+//    27  claim_rewards             28  fund_rewards              29  flush_fees
+//    30  set_governance            31  lock_governance           32  add_feed
+//    33  set_stake_asset           34  set_fee_router            35  gov_set_params
+//    36  gov_set_cycle_and_reward  37  gov_add_feed              38  gov_set_feed_paused
+//    39  gov_reset_cb_with_anchor  40  gov_set_commit_mode       41  gov_set_fee_router
+//    42  gov_set_stake_asset       43  get_price                 44  get_twap
+//    45  get_feed_info             46  get_provider_info         47  get_config
+//    48  get_version               49  get_commitment_hash       50  get_scheduled_info
 // ============================================================================
 
-const VERSION: string = "StakedOracle v3.0.0"
+const VERSION: string = "StakedOracle v3.1.0"
 
 const MAX_PROVIDERS: u64 = 32
 const MAX_FEEDS: u64 = 32
@@ -91,6 +92,7 @@ const CB_BPS_KEY: string = "cbb"
 const SLASH_BPS_KEY: string = "slb"
 const REWARD_PER_CYCLE_KEY: string = "rpc"
 const AUTO_SCHEDULE_KEY: string = "asc"
+const COMMIT_MODE_KEY: string = "cmd"
 const PROVIDER_COUNT_KEY: string = "pc"
 const FEED_COUNT_KEY: string = "fc"
 const TOTAL_STAKED_KEY: string = "tst"
@@ -111,9 +113,13 @@ const PROV_IDX_PREFIX: string = "pi:"
 const FEED_PREFIX: string = "f:"
 const SUB_PREFIX: string = "sub:"
 const SUB_FLAG_PREFIX: string = "sf:"
+const COMMIT_PREFIX: string = "cm:"
 const SCHED_FLAG_PREFIX: string = "sc:"
+const SCHED_HASH_PREFIX: string = "sh:"
+const SCHED_TOPO_PREFIX: string = "st:"
+const SCHED_GAS_PREFIX: string = "sg:"
 
-// RPC Events
+// RPC Events (+ native V7 emit_event on core lifecycle transitions)
 const EV_PROVIDER_REGISTERED: u64 = 1
 const EV_STAKE_ADDED: u64 = 2
 const EV_UNSTAKE_REQUESTED: u64 = 3
@@ -131,6 +137,7 @@ const EV_REWARDS_FUNDED: u64 = 14
 const EV_GOV_SET: u64 = 15
 const EV_GOV_LOCKED: u64 = 16
 const EV_PROVIDER_REMOVED: u64 = 17
+const EV_PRICE_COMMITTED: u64 = 18
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -152,6 +159,7 @@ hook constructor() -> u64 {
     s.store(SLASH_BPS_KEY, DEFAULT_SLASH_BPS)
     s.store(REWARD_PER_CYCLE_KEY, DEFAULT_REWARD_PER_CYCLE)
     s.store(AUTO_SCHEDULE_KEY, true)
+    s.store(COMMIT_MODE_KEY, false)
     s.store(PROVIDER_COUNT_KEY, 0u64)
     s.store(FEED_COUNT_KEY, 0u64)
     s.store(TOTAL_STAKED_KEY, 0u64)
@@ -222,12 +230,27 @@ fn sched_flag_key(feed_id: u64, cycle: u64) -> string {
     return SCHED_FLAG_PREFIX + feed_id.to_string(10u32) + ":" + cycle.to_string(10u32)
 }
 
-// 8. Provider slot key
+// 8. Commit-reveal sha256 commitment key ("cm:<feed>:<cycle>:<owner>")
+fn commit_key(feed_id: u64, cycle: u64, provider: Address) -> string {
+    return COMMIT_PREFIX + feed_id.to_string(10u32) + ":" + cycle.to_string(10u32) + ":" + provider.to_string()
+}
+
+// 9. Standard XELIS 1.26 Hash::sha256 commitment digest
+fn commit_hash_bytes(feed_id: u64, cycle: u64, price: u64, salt: bytes) -> Hash {
+    let payload: bytes = "XV_ORC_V1:".to_bytes()
+    payload.extend(feed_id.to_be_bytes())
+    payload.extend(cycle.to_be_bytes())
+    payload.extend(price.to_be_bytes())
+    payload.extend(salt)
+    return Hash::sha256(payload)
+}
+
+// 11. Provider slot key
 fn prov_idx_key(index: u64) -> string {
     return PROV_IDX_PREFIX + index.to_string(10u32)
 }
 
-// 9. Uncommitted XEL balance available for provider rewards & auto-scheduling gas
+// 12. Uncommitted XEL balance available for provider rewards & auto-scheduling gas
 fn free_xel_balance() -> u64 {
     let s: Storage = Storage::new()
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
@@ -295,7 +318,12 @@ fn do_aggregate(feed_id: u64, cycle: u64, reporter_opt: optional<Address>) {
 
     let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
     let cur_cycle: u64 = get_current_topoheight() / cyc_len
-    require(cycle < cur_cycle, "open_cyc")
+    let commit_mode: bool = s.load(COMMIT_MODE_KEY).unwrap_or(false)
+    if commit_mode {
+        require(checked_add(cycle, 1) < cur_cycle, "open_rev")
+    } else {
+        require(cycle < cur_cycle, "open_cyc")
+    }
 
     let has_agg: bool = s.load(feed_key(feed_id, "ha")).unwrap_or(false)
     let last_cyc: u64 = s.load(feed_key(feed_id, "lc")).unwrap_or(0)
@@ -381,6 +409,7 @@ fn do_aggregate(feed_id: u64, cycle: u64, reporter_opt: optional<Address>) {
             s.store(feed_key(feed_id, "lc"), cycle)
             s.store(feed_key(feed_id, "ha"), true)
             fire_rpc_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), jump_bps.to_string(10u32)])
+            emit_event(EV_CB_TRIPPED, [feed_id, cycle, jump_bps as u64])
             return
         }
     }
@@ -494,6 +523,7 @@ fn do_aggregate(feed_id: u64, cycle: u64, reporter_opt: optional<Address>) {
     }
 
     fire_rpc_event(EV_PRICE_AGGREGATED, [feed_id.to_string(10u32), cycle.to_string(10u32), median.to_string(10u32), twap.to_string(10u32)])
+    emit_event(EV_PRICE_AGGREGATED, [feed_id, cycle, median, twap])
 }
 
 // 13. Register as oracle provider (or top up & reuse existing slot — zero Sybil x32)
@@ -698,6 +728,49 @@ pub fn scheduled_aggregate(feed_id: u64, cycle: u64) -> u64 {
     return 0
 }
 
+// Collision-free ScheduledExecution auto-aggregation with 1.26 RPC tracking
+fn try_schedule_agg(feed_id: u64, price_cycle: u64, agg_cycle: u64, now: u64, cyc_len: u64) {
+    let s: Storage = Storage::new()
+    let auto_sch: bool = s.load(AUTO_SCHEDULE_KEY).unwrap_or(true)
+    if !auto_sch {
+        return
+    }
+    let sck: string = sched_flag_key(feed_id, price_cycle)
+    let sc_done: bool = s.load(sck).unwrap_or(false)
+    if sc_done {
+        return
+    }
+    // Stagger target topoheight per feed so multiple feeds sharing cyc_len never collide
+    let offset: u64 = feed_id % cyc_len
+    let target_topo: u64 = checked_add(agg_cycle * cyc_len, offset)
+    if target_topo <= now {
+        return
+    }
+    let needed: u64 = checked_add(SCHEDULED_AGG_MAX_GAS, checked_add(get_cost_per_scheduled_execution(), 20000))
+    if free_xel_balance() < needed {
+        return
+    }
+    if ScheduledExecution::get_pending(target_topo).is_some() {
+        return
+    }
+    s.store(sck, true)
+    let se_opt: optional<ScheduledExecution> = ScheduledExecution::new_at_topoheight(
+        scheduled_aggregate,
+        [feed_id, price_cycle],
+        SCHEDULED_AGG_MAX_GAS,
+        true,
+        target_topo
+    )
+    if se_opt.is_some() {
+        let se: ScheduledExecution = se_opt.expect("guarded")
+        s.store(SCHED_HASH_PREFIX + feed_id.to_string(10u32), se.get_hash().to_hex())
+        s.store(SCHED_TOPO_PREFIX + feed_id.to_string(10u32), se.get_topoheight().unwrap_or(target_topo))
+        s.store(SCHED_GAS_PREFIX + feed_id.to_string(10u32), se.get_max_gas())
+    } else {
+        s.store(sck, false)
+    }
+}
+
 // 20. Submit price observation (hot feeder OR cold owner) + auto-schedule aggregation
 entry submit_price(feed_id: u64, price: u64) -> u64 {
     let s: Storage = Storage::new()
@@ -723,36 +796,81 @@ entry submit_price(feed_id: u64, price: u64) -> u64 {
     let now: u64 = get_current_topoheight()
     let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
     let cycle: u64 = now / cyc_len
+    require(s.load(COMMIT_MODE_KEY).unwrap_or(false) == false, "commit_only")
     let fkey: string = sub_flag_key(feed_id, cycle, owner)
     require(s.load(fkey).unwrap_or(false) == false, "dup")
 
     s.store(fkey, true)
     s.store(sub_key(feed_id, cycle, owner), price)
 
-    // Best-effort native ScheduledExecution auto-aggregation at cycle close
-    let auto_sch: bool = s.load(AUTO_SCHEDULE_KEY).unwrap_or(true)
-    if auto_sch {
-        let sck: string = sched_flag_key(feed_id, cycle)
-        let sc_done: bool = s.load(sck).unwrap_or(false)
-        if sc_done == false {
-            let target_topo: u64 = checked_add(checked_add(cycle, 1) * cyc_len, 0)
-            let needed: u64 = checked_add(SCHEDULED_AGG_MAX_GAS, checked_add(get_cost_per_scheduled_execution(), 20000))
-            if target_topo > now && free_xel_balance() >= needed {
-                s.store(sck, true)
-                let se_opt: optional<ScheduledExecution> = ScheduledExecution::new_at_topoheight(
-                    scheduled_aggregate,
-                    [feed_id, cycle],
-                    SCHEDULED_AGG_MAX_GAS,
-                    true,
-                    target_topo
-                )
-                if se_opt.is_none() {
-                    s.store(sck, false)
-                }
-            }
-        }
-    }
+    // Best-effort collision-free ScheduledExecution auto-aggregation at cycle close
+    try_schedule_agg(feed_id, cycle, checked_add(cycle, 1), now, cyc_len)
 
+    fire_rpc_event(EV_PRICE_SUBMITTED, [feed_id.to_string(10u32), cycle.to_string(10u32), price.to_string(10u32)])
+    return 0
+}
+
+// Commit a blinded sha256 price hash during cycle c (XELIS 1.26 Hash::sha256)
+entry commit_price(feed_id: u64, commitment: Hash) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let fo_opt: optional<Address> = s.load(FEEDER_OWNER_PREFIX + caller.to_string())
+    let owner: Address = fo_opt.is_some() ? fo_opt.expect("guarded") : caller
+
+    require(s.load(PROV_ACTIVE_PREFIX + owner.to_string()).unwrap_or(false), "notprov")
+    let min_stake: u64 = s.load(MIN_STAKE_KEY).unwrap_or(DEFAULT_MIN_STAKE)
+    require(s.load(PROV_STAKE_PREFIX + owner.to_string()).unwrap_or(0) >= min_stake, "lowstake")
+    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
+    require(s.load(feed_key(feed_id, "cb")).unwrap_or(false) == false, "cb")
+    require(commitment != Hash::zero(), "badcommit")
+
+    let now: u64 = get_current_topoheight()
+    let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
+    let cycle: u64 = now / cyc_len
+    let ck: string = commit_key(feed_id, cycle, owner)
+    require(s.load(ck).is_none(), "dup")
+
+    s.store(ck, commitment)
+    fire_rpc_event(EV_PRICE_COMMITTED, [feed_id.to_string(10u32), cycle.to_string(10u32), commitment.to_hex()])
+    return 0
+}
+
+// Reveal a previously committed price during cycle c+1 and auto-schedule aggregation at c+2
+entry reveal_price(feed_id: u64, cycle: u64, price: u64, salt: bytes) -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let fo_opt: optional<Address> = s.load(FEEDER_OWNER_PREFIX + caller.to_string())
+    let owner: Address = fo_opt.is_some() ? fo_opt.expect("guarded") : caller
+
+    require(s.load(PROV_ACTIVE_PREFIX + owner.to_string()).unwrap_or(false), "notprov")
+    require(feed_id < s.load(FEED_COUNT_KEY).unwrap_or(0), "nofeed")
+    require(s.load(feed_key(feed_id, "cb")).unwrap_or(false) == false, "cb")
+    let min_p: u64 = s.load(feed_key(feed_id, "mn")).unwrap_or(1)
+    let max_p: u64 = s.load(feed_key(feed_id, "mx")).unwrap_or(0)
+    require(price >= min_p && price <= max_p, "range")
+
+    let now: u64 = get_current_topoheight()
+    let cyc_len: u64 = s.load(CYCLE_TOPOS_KEY).unwrap_or(DEFAULT_CYCLE_TOPOS)
+    let cur_cycle: u64 = now / cyc_len
+    require(cur_cycle == checked_add(cycle, 1), "badwin")
+
+    let ck: string = commit_key(feed_id, cycle, owner)
+    let cm_opt: optional<Hash> = s.load(ck)
+    require(cm_opt.is_some(), "nocommit")
+    let expected: Hash = commit_hash_bytes(feed_id, cycle, price, salt)
+    require(expected == cm_opt.expect("guarded"), "badreveal")
+
+    let fkey: string = sub_flag_key(feed_id, cycle, owner)
+    require(s.load(fkey).unwrap_or(false) == false, "dup")
+    s.store(fkey, true)
+    s.store(sub_key(feed_id, cycle, owner), price)
+    s.delete(ck)
+
+    try_schedule_agg(feed_id, cycle, checked_add(cycle, 2), now, cyc_len)
     fire_rpc_event(EV_PRICE_SUBMITTED, [feed_id.to_string(10u32), cycle.to_string(10u32), price.to_string(10u32)])
     return 0
 }
@@ -820,6 +938,7 @@ entry flush_fees() -> u64 {
     let ok: bool = transfer_contract(router, send_amt, asset)
     require(ok, "txfail")
     fire_rpc_event(EV_FEES_FLUSHED, [router.to_hex(), send_amt.to_string(10u32)])
+    emit_event(EV_FEES_FLUSHED, [send_amt, 0u64])
     return 0
 }
 
@@ -913,8 +1032,10 @@ pub fn gov_set_feed_paused(feed_id: u64, paused: bool) -> u64 {
     s.store(feed_key(feed_id, "cb"), paused)
     if paused {
         fire_rpc_event(EV_CB_TRIPPED, [feed_id.to_string(10u32), "gov"])
+        emit_event(EV_CB_TRIPPED, [feed_id, 0u64, 0u64])
     } else {
         fire_rpc_event(EV_CB_RESET, [feed_id.to_string(10u32)])
+        emit_event(EV_CB_RESET, [feed_id, 0u64])
     }
     return 0
 }
@@ -941,6 +1062,14 @@ pub fn gov_reset_cb_with_anchor(feed_id: u64, new_anchor: u64) -> u64 {
         s.store(feed_key(feed_id, "bp"), true)
     }
     fire_rpc_event(EV_CB_RESET, [feed_id.to_string(10u32), new_anchor.to_string(10u32)])
+    emit_event(EV_CB_RESET, [feed_id, new_anchor])
+    return 0
+}
+
+// Governance: enable/disable sha256 commit-reveal mode (ACT_BOOL)
+pub fn gov_set_commit_mode(enabled: bool) -> u64 {
+    only_gov()
+    Storage::new().store(COMMIT_MODE_KEY, enabled)
     return 0
 }
 
@@ -1037,4 +1166,21 @@ pub fn get_config() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, bool, 
 // 42. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// Compute exact XELIS 1.26 Hash::sha256 commitment hash for commit_price()
+pub fn get_commitment_hash(feed_id: u64, cycle: u64, price: u64, salt: bytes) -> Hash {
+    return commit_hash_bytes(feed_id, cycle, price, salt)
+}
+
+// Read latest ScheduledExecution tracking metadata & commit_mode flag
+pub fn get_scheduled_info(feed_id: u64) -> (string, u64, u64, bool) {
+    let s: Storage = Storage::new()
+    let fk: string = feed_id.to_string(10u32)
+    return (
+        s.load(SCHED_HASH_PREFIX + fk).unwrap_or(""),
+        s.load(SCHED_TOPO_PREFIX + fk).unwrap_or(0),
+        s.load(SCHED_GAS_PREFIX + fk).unwrap_or(0),
+        s.load(COMMIT_MODE_KEY).unwrap_or(false)
+    )
 }

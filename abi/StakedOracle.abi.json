@@ -1,7 +1,7 @@
 {
   "data": [
     {
-      "entry_id": 13,
+      "entry_id": 15,
       "name": "register_provider",
       "outputs": "u64",
       "params": [
@@ -13,14 +13,14 @@
       "type": "entry"
     },
     {
-      "entry_id": 14,
+      "entry_id": 16,
       "name": "add_stake",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 15,
+      "entry_id": 17,
       "name": "set_feeder",
       "outputs": "u64",
       "params": [
@@ -32,7 +32,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 16,
+      "entry_id": 18,
       "name": "request_unstake",
       "outputs": "u64",
       "params": [
@@ -44,14 +44,14 @@
       "type": "entry"
     },
     {
-      "entry_id": 17,
+      "entry_id": 19,
       "name": "withdraw_unstake",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 18,
+      "entry_id": 20,
       "name": "remove_inactive_provider",
       "outputs": "u64",
       "params": [
@@ -63,7 +63,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 20,
+      "entry_id": 23,
       "name": "submit_price",
       "outputs": "u64",
       "params": [
@@ -79,7 +79,47 @@
       "type": "entry"
     },
     {
-      "entry_id": 21,
+      "entry_id": 24,
+      "name": "commit_price",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        },
+        {
+          "name": "commitment",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 25,
+      "name": "reveal_price",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "feed_id",
+          "type": "u64"
+        },
+        {
+          "name": "cycle",
+          "type": "u64"
+        },
+        {
+          "name": "price",
+          "type": "u64"
+        },
+        {
+          "name": "salt",
+          "type": "bytes"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 26,
       "name": "aggregate_feed",
       "outputs": "u64",
       "params": [
@@ -95,28 +135,28 @@
       "type": "entry"
     },
     {
-      "entry_id": 22,
+      "entry_id": 27,
       "name": "claim_rewards",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 23,
+      "entry_id": 28,
       "name": "fund_rewards",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 24,
+      "entry_id": 29,
       "name": "flush_fees",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 25,
+      "entry_id": 30,
       "name": "set_governance",
       "outputs": "u64",
       "params": [
@@ -128,14 +168,14 @@
       "type": "entry"
     },
     {
-      "entry_id": 26,
+      "entry_id": 31,
       "name": "lock_governance",
       "outputs": "u64",
       "params": [],
       "type": "entry"
     },
     {
-      "entry_id": 27,
+      "entry_id": 32,
       "name": "add_feed",
       "outputs": "u64",
       "params": [
@@ -159,7 +199,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 28,
+      "entry_id": 33,
       "name": "set_stake_asset",
       "outputs": "u64",
       "params": [
@@ -171,7 +211,7 @@
       "type": "entry"
     },
     {
-      "entry_id": 29,
+      "entry_id": 34,
       "name": "set_fee_router",
       "outputs": "u64",
       "params": [
