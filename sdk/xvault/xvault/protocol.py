@@ -412,30 +412,34 @@ def val_addr(a: str) -> dict:  return _prim("opaque", {"type": "Address", "value
 def val_array(cells: list) -> dict:
     return {"type": "object", "value": cells}
 
+def val_bytes_hex(b: bytes) -> dict: return {"type": "bytes", "value": b.hex()}
+
+
 def parse_cell(cell: Any) -> Any:
-    """Storage cell -> plain Python value (u64 as int, Hash/Address as hex str)."""
+    """Storage cell -> plain Python value (supports v1.25 ValueCell & 1.26 OwnedValue)."""
     if cell is None:
         return None
+    if not isinstance(cell, dict):
+        return cell
     t = cell.get("type")
-    if t == "primitive":
-        v = cell.get("value") or {}
-        vt, val = v.get("type"), v.get("value")
-        if vt in ("u8", "u16", "u32", "u64", "u128", "u256",
-                  "amount", "balance", "nonce", "fee"):
-            return int(val)
-        if vt == "boolean":
-            return bool(val)
-        if vt == "string":
-            return val
-        if vt == "opaque":
-            return val.get("value") if isinstance(val, dict) else val
-        if vt == "null":
-            return None
+    val = cell.get("value")
+    if t == "primitive" and isinstance(val, dict):
+        t, val = val.get("type"), val.get("value")
+    if t in ("u8", "u16", "u32", "u64", "u128", "u256",
+             "amount", "balance", "nonce", "fee"):
+        return int(val)
+    if t == "boolean":
+        return bool(val)
+    if t == "string":
         return val
+    if t == "opaque":
+        return val.get("value") if isinstance(val, dict) else val
+    if t == "null":
+        return None
     if t == "object":
-        return [parse_cell(c) for c in cell.get("value") or []]
+        return [parse_cell(c) for c in val or []]
     if t == "bytes":
-        return cell.get("value")
+        return val
     return cell
 
 
@@ -559,7 +563,8 @@ class DaemonClient:
                                  params: Optional[list] = None,
                                  deposits: Optional[dict] = None,
                                  max_gas: int = INVOKE_GAS,
-                                 caller: Optional[str] = None) -> dict:
+                                 source: Optional[str] = None,
+                                 permission: str = "all") -> dict:
         """XELIS 1.26.0+: simulate invoke_contract without writing chain state."""
         payload: dict[str, Any] = {
             "contract": contract,
@@ -567,9 +572,10 @@ class DaemonClient:
             "parameters": params or [],
             "deposits": deposits or {},
             "max_gas": int(max_gas),
+            "permission": permission,
         }
-        if caller:
-            payload["caller"] = caller
+        if source:
+            payload["source"] = source
         return self._call("simulate_contract_invoke", payload)
 
 
