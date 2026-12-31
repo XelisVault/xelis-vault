@@ -165,7 +165,7 @@ const EV_GOV_LOCKED: u64 = 17
 const BORROW_PAUSED_KEY: string = "bpz"
 const OPS_GAS_KEY: string = "opg"
 const ORACLE_EV_CB_TRIPPED: u64 = 8
-const CB_LISTENER_MAX_GAS: u64 = 200000
+const CB_LISTENER_MAX_GAS: u64 = 600000
 const COST_EVENT_LISTENER_XEL: u64 = 50000
 const EV_OPS_FUNDED: u64 = 18
 const PSM_KEY: string = "psm"
@@ -1564,13 +1564,14 @@ pub fn on_oracle_cb(feed_id: u64, cycle: u64, jump_bps: u64) -> u64 {
         fire_rpc_event(EV_PAUSED, ["borrow_cb_auto", cycle.to_string(10u32), jump_bps.to_string(10u32)])
         emit_event(EV_PAUSED, [1u64, feed_id])
     }
-    if free_ops_xel() >= checked_add(COST_EVENT_LISTENER_XEL, 10000) {
+    let renew_cost: u64 = checked_add(CB_LISTENER_MAX_GAS, checked_add(COST_EVENT_LISTENER_XEL, 20000))
+    if free_ops_xel() >= renew_cost {
         let c_opt: optional<Contract> = Contract::new(orc)
         if c_opt.is_some() {
             let ok: bool = c_opt.expect("guarded").listen_event(ORACLE_EV_CB_TRIPPED, on_oracle_cb, CB_LISTENER_MAX_GAS)
             if ok {
                 let cur_ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
-                s.store(OPS_GAS_KEY, cur_ops >= COST_EVENT_LISTENER_XEL ? cur_ops - COST_EVENT_LISTENER_XEL : 0)
+                s.store(OPS_GAS_KEY, cur_ops >= renew_cost ? cur_ops - renew_cost : 0)
             }
         }
     }

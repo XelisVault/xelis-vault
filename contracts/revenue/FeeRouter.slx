@@ -40,8 +40,8 @@ const DEFAULT_STAKERS_BPS: u64 = 4500
 const DEFAULT_BUFFER_BPS: u64 = 2500
 const DEFAULT_ORACLE_BPS: u64 = 1500
 const DEFAULT_TREASURY_BPS: u64 = 1500
-const BLOCK_END_DIST_MAX_GAS: u64 = 300000
-const DIST_LISTENER_MAX_GAS: u64 = 300000
+const BLOCK_END_DIST_MAX_GAS: u64 = 1500000
+const DIST_LISTENER_MAX_GAS: u64 = 1500000
 const COST_EVENT_LISTENER_XEL: u64 = 50000
 const COST_SCHED_BLOCK_END_XEL: u64 = 5000
 const EV_SRC_FEES_FLUSHED: u64 = 11
@@ -283,13 +283,14 @@ pub fn on_fees_flushed(xel_amt: u64, xusd_amt: u64) -> u64 {
         let (unused_x, unused_u) = do_distribute()
         if unused_x == 0 && unused_u == 0 { }
     }
-    if free_ops_xel() >= checked_add(COST_EVENT_LISTENER_XEL, 10000) {
+    let renew_cost: u64 = checked_add(DIST_LISTENER_MAX_GAS, checked_add(COST_EVENT_LISTENER_XEL, 20000))
+    if free_ops_xel() >= renew_cost {
         let c_opt: optional<Contract> = Contract::new(cc)
         if c_opt.is_some() {
             let ok: bool = c_opt.expect("guarded").listen_event(EV_SRC_FEES_FLUSHED, on_fees_flushed, DIST_LISTENER_MAX_GAS)
             if ok {
                 let cur_ops: u64 = s.load(OPS_GAS_KEY).unwrap_or(0)
-                s.store(OPS_GAS_KEY, cur_ops >= COST_EVENT_LISTENER_XEL ? cur_ops - COST_EVENT_LISTENER_XEL : 0)
+                s.store(OPS_GAS_KEY, cur_ops >= renew_cost ? cur_ops - renew_cost : 0)
             }
         }
     }

@@ -766,7 +766,7 @@ async fn xelis_126_v7_events_commit_reveal_and_block_end_sched() -> anyhow::Resu
                 calls: vec![
                     call_entry(&h_orc, 23, &alice, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
                     call_entry(&h_orc, 23, &bob, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
-                    call_entry(&h_orc, 23, &carol, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                    call_entry(&h_orc, 23, &carol, vec![ov_u64(0), ov_u64(100_000_000)], vec![]), // outlier -> slash -> fo > 0
                 ],
             },
             PlaybookBlock {
@@ -774,7 +774,9 @@ async fn xelis_126_v7_events_commit_reveal_and_block_end_sched() -> anyhow::Resu
                 height: None,
                 timestamp: None,
                 calls: vec![
-                    call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(10)], vec![]), // agg cycle 10 = $2.00
+                    call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(10)], vec![]), // agg cycle 10 = $2.00 + slash carol
+                    call_entry(&h_orc, 16, &carol, vec![], vec![(XELIS_ASSET, 10 * ONE)]), // reactivate carol after 5% slash
+                    call_entry(&h_orc, 29, &deployer, vec![], vec![]), // Oracle.flush_fees() -> V7 FeeRouter.on_fees_flushed
                     call_entry(&h_orc, 23, &alice, vec![ov_u64(0), ov_u64(100_000_000)], vec![]), // -50% jump!
                     call_entry(&h_orc, 23, &bob, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
                     call_entry(&h_orc, 23, &carol, vec![ov_u64(0), ov_u64(100_000_000)], vec![]),
@@ -791,10 +793,14 @@ async fn xelis_126_v7_events_commit_reveal_and_block_end_sched() -> anyhow::Resu
         ],
     };
     let out2 = pb2.execute(out.storage).await?;
+    assert_ok(&out2.report, 265, 0, "Oracle.agg cycle 10 ($2.00 + slash carol)");
+    assert_ok(&out2.report, 265, 1, "Oracle.add_stake carol reactivate");
+    assert_ok(&out2.report, 265, 2, "Oracle.flush_fees triggers FeeRouter.on_fees_flushed");
+    assert!(get_u64(&out2.storage, &h_fr, "dx") > 0, "FeeRouter.on_fees_flushed MUST complete do_distribute() via V7 listen_event!");
     assert_ok(&out2.report, 289, 0, "Oracle.agg trips CB & emits V7 event");
     assert!(get_bool(&out2.storage, &h_orc, "f:0:cb"), "Oracle CB must trip");
     assert!(get_bool(&out2.storage, &h_ve, "bpz"), "VaultEngine MUST auto soft-pause borrows via V7 listen_event!");
-    println!("  OK   XELIS 1.26 V7 autonomous CB listener auto-paused VaultEngine borrows!");
+    println!("  OK   XELIS 1.26 V7 autonomous listeners: FeeRouter.on_fees_flushed & VaultEngine.on_oracle_cb verified!");
     let _ = ExitValue::ExitCode(0);
     Ok(())
 }
