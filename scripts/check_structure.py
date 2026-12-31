@@ -53,7 +53,7 @@ def check_contracts_layout(repo: Path) -> List[str]:
             problems.append(f"contracts/ must contain only .slx files — found {p.relative_to(repo)}")
 
     # Active contract families, one directory each:
-    # mixer, launchpad, dex, community, oracle, vault, chat, governance, token, revenue.
+    # mixer, launchpad, dex, community, oracle, vault, chat, governance, token, revenue, psm.
     # Adding a family is a deliberate layout decision: extend this tuple,
     # the CI workflow comment and docs/ARCHITECTURE.md in the same commit.
     active_families = (
@@ -67,6 +67,7 @@ def check_contracts_layout(repo: Path) -> List[str]:
         "governance",
         "token",
         "revenue",
+        "psm",
     )
     for p in slx_files:
         parts = p.relative_to(contracts).parts
@@ -190,7 +191,7 @@ def main(argv=None) -> int:
     print("=" * 78)
 
     sections = [
-        ("contracts/ layout (only .slx under contracts/mixer|launchpad|dex|community|oracle|vault|chat|governance|token|revenue/)", check_contracts_layout),
+        ("contracts/ layout (only .slx under contracts/mixer|launchpad|dex|community|oracle|vault|chat|governance|token|revenue|psm/)", check_contracts_layout),
         ("no legacy/ imports in active scripts", check_no_legacy_imports),
         ("no secrets in active files", check_no_secrets),
         ("no binary blobs outside legacy/", check_no_blobs),

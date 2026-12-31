@@ -53,10 +53,12 @@
 //    57  gov_set_oracle             58  gov_set_fee_router         59  gov_trigger_shutdown
 //    60  get_vault                  61  get_sp_position            62  get_health_bps
 //    63  get_stats                  64  get_config                 65  get_version
-//    66  get_ops_status
+//    66  get_ops_status             67  only_psm                   68  set_psm
+//    69  gov_set_psm                70  psm_mint                   71  psm_burn
+//    72  get_psm_status
 // ============================================================================
 
-const VERSION: string = "VaultEngine v5.1.0"
+const VERSION: string = "VaultEngine v5.2.0"
 
 const PRICE_DECIMALS: u128 = 100000000u128
 const FEE_SCALE: u128 = 1000000000000u128
@@ -165,6 +167,12 @@ const ORACLE_EV_CB_TRIPPED: u64 = 8
 const CB_LISTENER_MAX_GAS: u64 = 200000
 const COST_EVENT_LISTENER_XEL: u64 = 50000
 const EV_OPS_FUNDED: u64 = 18
+const PSM_KEY: string = "psm"
+const PSM_CEILING_KEY: string = "pmc"
+const PSM_MINTED_KEY: string = "pmm"
+const EV_PSM_SET: u64 = 19
+const EV_PSM_MINT: u64 = 20
+const EV_PSM_BURN: u64 = 21
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -181,6 +189,8 @@ hook constructor() -> u64 {
     s.store(PAUSED_KEY, false)
     s.store(BORROW_PAUSED_KEY, false)
     s.store(OPS_GAS_KEY, 0u64)
+    s.store(PSM_CEILING_KEY, 0u64)
+    s.store(PSM_MINTED_KEY, 0u64)
     s.store(SHUTDOWN_KEY, false)
     s.store(SHUTDOWN_PRICE_KEY, 0u64)
     s.store(SHUTDOWN_SUPPLY_KEY, 0u64)
@@ -1412,20 +1422,26 @@ entry claim_shutdown_xusd() -> u64 {
     let sh_supply: u64 = s.load(SHUTDOWN_SUPPLY_KEY).unwrap_or(0)
     require(sh_supply > 0 && total_coll > 0, "empty")
 
-    let par_xel: u128 = (dep as u128) * PRICE_DECIMALS / (sh_price as u128)
-    let prorata_xel: u128 = mul_div_u128(dep as u128, total_coll as u128, sh_supply as u128)
+    let claim_dep: u64 = dep <= sh_supply ? dep : sh_supply
+    let refund: u64 = dep - claim_dep
+    let par_xel: u128 = (claim_dep as u128) * PRICE_DECIMALS / (sh_price as u128)
+    let prorata_xel: u128 = mul_div_u128(claim_dep as u128, total_coll as u128, sh_supply as u128)
     let payout: u64 = par_xel < prorata_xel ? (par_xel as u64) : (prorata_xel as u64)
     require(payout > 0, "dust")
 
     s.store(TOTAL_COLL_KEY, total_coll - payout)
-    s.store(SHUTDOWN_SUPPLY_KEY, sh_supply >= dep ? sh_supply - dep : 0)
+    s.store(SHUTDOWN_SUPPLY_KEY, sh_supply - claim_dep)
 
-    let ok_burn: bool = burn(dep, xusd_hash)
+    let ok_burn: bool = burn(claim_dep, xusd_hash)
     require(ok_burn, "burnfail")
     let xel: Hash = s.load(XEL_ASSET_KEY).unwrap_or(get_xelis_asset())
     let ok_tx: bool = transfer(caller, payout, xel)
     require(ok_tx, "txfail")
-    fire_rpc_event(EV_SHUTDOWN_CLAIM, ["xusd", caller.to_string(), dep.to_string(10u32), payout.to_string(10u32)])
+    if refund > 0 {
+        let ok_ref: bool = transfer(caller, refund, xusd_hash)
+        require(ok_ref, "txfail")
+    }
+    fire_rpc_event(EV_SHUTDOWN_CLAIM, ["xusd", caller.to_string(), claim_dep.to_string(10u32), payout.to_string(10u32)])
     exit_guard()
     return 0
 }
@@ -1682,12 +1698,14 @@ pub fn gov_trigger_shutdown(fallback_price: u64) -> u64 {
     require(locked_price > 0, "noprice")
 
     let sh_supply: u64 = s.load(TOTAL_PRINC_KEY).unwrap_or(0)
+    let psm_sup: u64 = s.load(PSM_MINTED_KEY).unwrap_or(0)
     let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
     if xusd_opt.is_some() {
         let a_opt: optional<Asset> = Asset::get_by_hash(xusd_opt.expect("guarded"))
         if a_opt.is_some() {
             let live_sup: u64 = a_opt.expect("guarded").get_supply()
-            if live_sup > sh_supply { sh_supply = live_sup }
+            let cdp_live: u64 = live_sup > psm_sup ? live_sup - psm_sup : 0
+            if cdp_live > sh_supply { sh_supply = cdp_live }
         }
     }
 
@@ -1791,5 +1809,119 @@ pub fn get_ops_status() -> (u64, bool) {
     return (
         s.load(OPS_GAS_KEY).unwrap_or(0),
         s.load(BORROW_PAUSED_KEY).unwrap_or(false)
+    )
+}
+
+// 67. Authorized PSM contract caller guard
+fn only_psm() {
+    let s: Storage = Storage::new()
+    let psm_opt: optional<Hash> = s.load(PSM_KEY)
+    require(psm_opt.is_some(), "npsm")
+    let cc_opt: optional<Hash> = get_contract_caller()
+    require(cc_opt.is_some() && cc_opt.expect("guarded") == psm_opt.expect("guarded"), "notpsm")
+}
+
+// 68. Bootstrap: configure authorized PegStabilityModule and global PSM debt ceiling
+entry set_psm(psm: Hash, ceiling: u64) -> u64 {
+    only_bootstrap()
+    require(psm != Hash::zero(), "badpsm")
+    require(ceiling <= XUSD_MAX_SUPPLY, "badceil")
+    let s: Storage = Storage::new()
+    s.store(PSM_KEY, psm)
+    s.store(PSM_CEILING_KEY, ceiling)
+    fire_rpc_event(EV_PSM_SET, [psm.to_hex(), ceiling.to_string(10u32)])
+    return 0
+}
+
+// 69. Governance: update authorized PSM contract and/or global PSM debt ceiling (ACT_HASH_U64)
+pub fn gov_set_psm(psm: Hash, ceiling: u64) -> u64 {
+    only_gov()
+    require(ceiling <= XUSD_MAX_SUPPLY, "badceil")
+    let s: Storage = Storage::new()
+    if psm != Hash::zero() {
+        s.store(PSM_KEY, psm)
+    }
+    if ceiling > 0 {
+        require(s.load(PSM_KEY).is_some(), "badpsm")
+    }
+    s.store(PSM_CEILING_KEY, ceiling)
+    let cur_opt: optional<Hash> = s.load(PSM_KEY)
+    let cur_hex: string = cur_opt.is_some() ? cur_opt.expect("guarded").to_hex() : ""
+    fire_rpc_event(EV_PSM_SET, [cur_hex, ceiling.to_string(10u32)])
+    emit_event(EV_PSM_SET, [ceiling, s.load(PSM_MINTED_KEY).unwrap_or(0)])
+    return 0
+}
+
+// 70. PSM cross-call: mint 1:1 xUSD up to global PSM debt ceiling and send to PSM contract
+pub fn psm_mint(amount: u64) -> u64 {
+    only_psm()
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(SHUTDOWN_KEY).unwrap_or(false) == false, "shutdown")
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    require(s.load(BORROW_PAUSED_KEY).unwrap_or(false) == false, "borrow_paused")
+    require(amount > 0, "badamt")
+
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let psm_opt: optional<Hash> = s.load(PSM_KEY)
+    require(psm_opt.is_some(), "npsm")
+    let psm: Hash = psm_opt.expect("guarded")
+
+    let next_minted: u64 = checked_add(s.load(PSM_MINTED_KEY).unwrap_or(0), amount)
+    let psm_ceil: u64 = s.load(PSM_CEILING_KEY).unwrap_or(0)
+    require(next_minted <= psm_ceil, "psmceil")
+    let total_est: u64 = checked_add(s.load(TOTAL_PRINC_KEY).unwrap_or(0), next_minted)
+    require(total_est <= XUSD_MAX_SUPPLY, "maxsup")
+
+    let asset_opt: optional<Asset> = Asset::get_by_hash(xusd_hash)
+    require(asset_opt.is_some(), "noxusd")
+    let ok_mint: bool = asset_opt.expect("guarded").mint(amount)
+    require(ok_mint, "mintfail")
+
+    s.store(PSM_MINTED_KEY, next_minted)
+    let ok_tx: bool = transfer_contract(psm, amount, xusd_hash)
+    require(ok_tx, "txfail")
+    fire_rpc_event(EV_PSM_MINT, [psm.to_hex(), amount.to_string(10u32), next_minted.to_string(10u32)])
+    emit_event(EV_PSM_MINT, [amount, next_minted])
+    exit_guard()
+    return 0
+}
+
+// 71. PSM cross-call: burn xUSD returned by PSM (UNGATED exit — works during pause/shutdown)
+pub fn psm_burn(amount: u64) -> u64 {
+    only_psm()
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(amount > 0, "badamt")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+
+    let dep: u64 = get_deposit_for_asset(xusd_hash).unwrap_or(0)
+    require(dep == amount, "baddep")
+    let cur_minted: u64 = s.load(PSM_MINTED_KEY).unwrap_or(0)
+    require(cur_minted >= amount, "psmacc")
+    let next_minted: u64 = cur_minted - amount
+    s.store(PSM_MINTED_KEY, next_minted)
+
+    let ok_burn: bool = burn(amount, xusd_hash)
+    require(ok_burn, "burnfail")
+    fire_rpc_event(EV_PSM_BURN, [amount.to_string(10u32), next_minted.to_string(10u32)])
+    emit_event(EV_PSM_BURN, [amount, next_minted])
+    exit_guard()
+    return 0
+}
+
+// 72. Read PSM configuration and minted balance (psm_hex, psm_minted, psm_ceiling)
+pub fn get_psm_status() -> (string, u64, u64) {
+    let s: Storage = Storage::new()
+    let psm_opt: optional<Hash> = s.load(PSM_KEY)
+    let psm_hex: string = psm_opt.is_some() ? psm_opt.expect("guarded").to_hex() : ""
+    return (
+        psm_hex,
+        s.load(PSM_MINTED_KEY).unwrap_or(0),
+        s.load(PSM_CEILING_KEY).unwrap_or(0)
     )
 }

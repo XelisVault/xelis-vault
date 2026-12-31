@@ -223,6 +223,22 @@
       "outputs": "u64",
       "params": [],
       "type": "entry"
+    },
+    {
+      "entry_id": 68,
+      "name": "set_psm",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "psm",
+          "type": "Hash"
+        },
+        {
+          "name": "ceiling",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
     }
   ],
   "internal_types": [],

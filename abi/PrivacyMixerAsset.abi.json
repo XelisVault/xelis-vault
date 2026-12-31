@@ -1,0 +1,173 @@
+{
+  "data": [
+    {
+      "entry_id": 11,
+      "name": "init_asset",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        },
+        {
+          "name": "d0",
+          "type": "u64"
+        },
+        {
+          "name": "d1",
+          "type": "u64"
+        },
+        {
+          "name": "d2",
+          "type": "u64"
+        },
+        {
+          "name": "d3",
+          "type": "u64"
+        },
+        {
+          "name": "max_relayer_fee",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "pubkey",
+          "type": "bytes"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "release",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "denom_idx",
+          "type": "u8"
+        },
+        {
+          "name": "ring_indices",
+          "type": "u64[]"
+        },
+        {
+          "name": "key_image",
+          "type": "bytes"
+        },
+        {
+          "name": "c0",
+          "type": "bytes"
+        },
+        {
+          "name": "responses",
+          "type": "bytes[]"
+        },
+        {
+          "name": "recipient",
+          "type": "Address"
+        },
+        {
+          "name": "relayer_fee",
+          "type": "u64"
+        },
+        {
+          "name": "not_before_topo",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "pause",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "unpause",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 16,
+      "name": "emergency_exit",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 17,
+      "name": "raise_alarm",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 18,
+      "name": "set_fee_bps",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "bps",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 19,
+      "name": "set_cooldown",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "topos",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 20,
+      "name": "set_fee_recipient",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "recipient",
+          "type": "Address"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 21,
+      "name": "claim_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 22,
+      "name": "renounce_ownership",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

@@ -1,6 +1,6 @@
-# VaultEngine v5
+# VaultEngine v5.2
 
-> `contracts/vault/VaultEngine.slx` · v5.0.0 · Internally audited, machine-checked in CI, no external audit yet.
+> `contracts/vault/VaultEngine.slx` · v5.2.0 · Internally audited, machine-checked in CI, no external audit yet.
 
 Self-contained CDP lending engine (`XEL -> xUSD`) compatible with XELIS
 `ContractVersion::V1` (mainnet `v1.25.0` and testnet `v1.26.0`), combining:
@@ -10,7 +10,8 @@ Self-contained CDP lending engine (`XEL -> xUSD`) compatible with XELIS
 - **Unified `debt_shares` + `fee_index` (`u128`)** — single debt model eliminating stale unpaid interest; BTree redemption key `(coll_per_share, vid)` is invariant to both oracle price updates and time-accrued interest.
 - **Liquity-style O(1) Stability Pool (`P/S/epoch/scale`)** — absorbs liquidations instantly without needing external `xUSD`, earning XEL liquidation discounts plus a share of accrued `xUSD` stability-fee interest.
 - **O(1) redistribution fallback (`L_COLL`/`L_SHARES`/`L_PRINC`)** — when the Stability Pool is empty, remaining debt and collateral redistribute across active vaults (zero orphaned bad debt; `other_shares == 0` decrements `TOTAL_SHARES_KEY`/`TOTAL_PRINC_KEY` while recording `BAD_DEBT_KEY`).
-- **Recovery Mode (`220%` TCR)** & **Global Settlement** — fair pro-rata emergency shutdown claims for both `xUSD` holders and vault owners.
+- **Recovery Mode (`220%` TCR)** & **Global Settlement** — fair pro-rata emergency shutdown claims for both `xUSD` holders and vault owners, isolated from PSM-minted supply.
+- **Peg Stability Module (PSM) hooks (`v5.2.0`)** — strictly authorized `psm_mint` / `psm_burn` entrypoints allowing `PegStabilityModule v1.0.0` to mint/burn `xUSD` 1:1 against capped decentralized reserves without diluting CDP collateral claims.
 - **`MemoryStorage` reentrancy guard** & **`fire_rpc_event` payloads** (500 gas vs 2,000 for `emit_event`).
 
 ## Key Fixes Over v4.0.0
@@ -21,8 +22,9 @@ Self-contained CDP lending engine (`XEL -> xUSD`) compatible with XELIS
 4. **Dust DoS & underwater redemption protection**: enforces `MIN_DEBT = 50 xUSD`, `DEBT_CEILING = 250k xUSD`, refuses redeeming across unliquidated underwater vaults (`"liqfirst"`), and scales `take` proportionally if collateral < `take / price`.
 5. **Dynamic `baseRate` redemption fee**: decays over time and rises with redeemed share of supply.
 6. **Governance auth lock**: once `lock_governance()` runs, all `pub fn gov_*` strictly require `get_contract_caller() == GOV_KEY` (zero single-EOA admin).
+7. **Global Settlement PSM isolation (`v5.2.0`)**: `gov_trigger_shutdown` subtracts `PSM_MINTED_KEY` from live `xUSD` supply so `sh_supply` backs CDP debt only, and `claim_shutdown_xusd` caps burns at `sh_supply` while refunding excess `xUSD` so PSM holders always exit 1:1 directly from `PegStabilityModule`.
 
-## Chunk Table (`0..60`, CI-checked)
+## Chunk Table (`0..72`, CI-checked)
 
 | ID | Name | Kind |
 |---:|---|---|
@@ -47,12 +49,16 @@ Self-contained CDP lending engine (`XEL -> xUSD`) compatible with XELIS
 | 46 | `claim_shutdown_xusd()` | entry |
 | 47 | `claim_shutdown_collateral(vid)` | entry |
 | 48 | `flush_fees()` | entry |
-| 49 | `gov_set_params(...)` | pub fn (gov-locked) |
-| 50 | `gov_set_risk_caps(...)` | pub fn (gov-locked) |
-| 51 | `gov_set_paused(...)` | pub fn (gov-locked) |
-| 52 | `gov_set_oracle(...)` | pub fn (gov-locked) |
-| 53 | `gov_set_fee_router(...)` | pub fn (gov-locked) |
-| 54 | `gov_trigger_shutdown(fallback_price)` | pub fn (gov-locked) |
-| 55–60 | `get_vault`, `get_sp_position`, `get_health_bps`, `get_stats`, `get_config`, `get_version` | read-only views |
+| 49–50 | `free_ops_xel`, `on_oracle_cb` | fn / pub fn (V7 CB listener) |
+| 51–52 | `fund_ops`, `arm_oracle_listener` | entry |
+| 53–59 | `gov_set_borrow_paused`, `gov_set_params`, `gov_set_risk_caps`, `gov_set_paused`, `gov_set_oracle`, `gov_set_fee_router`, `gov_trigger_shutdown` | pub fn (gov-locked) |
+| 60–66 | `get_vault`, `get_sp_position`, `get_health_bps`, `get_stats`, `get_config`, `get_version`, `get_ops_status` | read-only views |
+| 67 | `only_psm()` | private fn |
+| 68 | `set_psm(psm, ceiling)` | entry (bootstrap) |
+| 69 | `gov_set_psm(psm, ceiling)` | pub fn (gov-locked, `ACT_HASH_U64`) |
+| 70 | `psm_mint(amount)` | pub fn (PSM-only) |
+| 71 | `psm_burn(amount)` | pub fn (PSM-only, ungated exit) |
+| 72 | `get_psm_status()` | read-only view |
 
+> Everyday users who simply want `$1` confidential `xUSD` without managing LTV or liquidations can acquire it in one click via an open `XEL / xUSD` pool on `LaunchDEX v2` (`create_pool_open`) or 1:1 via `PegStabilityModule v1.0.0` (see `docs/PSM.md`).
 > Note: `get_health_bps` and `get_stats` project `fee_index` forward to the current topoheight so off-chain quotes match live debt exactly.

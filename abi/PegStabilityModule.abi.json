@@ -1,0 +1,120 @@
+{
+  "data": [
+    {
+      "entry_id": 7,
+      "name": "set_vault_engine",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "vault",
+          "type": "Hash"
+        },
+        {
+          "name": "xusd",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 8,
+      "name": "set_fee_router",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "router",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "set_governance",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gov",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 10,
+      "name": "configure_asset",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        },
+        {
+          "name": "ceiling",
+          "type": "u64"
+        },
+        {
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 11,
+      "name": "set_fees",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "fee_in_bps",
+          "type": "u64"
+        },
+        {
+          "name": "fee_out_bps",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 12,
+      "name": "lock_governance",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 13,
+      "name": "swap_reserve_for_xusd",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 14,
+      "name": "swap_xusd_for_reserve",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "asset",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 15,
+      "name": "flush_fees",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

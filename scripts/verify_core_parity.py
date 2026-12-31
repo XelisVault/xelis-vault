@@ -24,7 +24,9 @@ from xvault.protocol import (  # noqa: E402
     CHAT_ENTRY_IDS,
     FEE_ROUTER_ENTRY_IDS,
     GOVERNANCE_ENTRY_IDS,
+    MIXER_ASSET_ENTRY_IDS,
     ORACLE_ENTRY_IDS,
+    PSM_ENTRY_IDS,
     VAULT_ENTRY_IDS,
     VLT_ASSET_ENTRY_IDS,
 )
@@ -33,6 +35,8 @@ CONTRACTS = [
     ("contracts/token/VLTAsset.slx", "abi/VLTAsset.abi.json", VLT_ASSET_ENTRY_IDS),
     ("contracts/oracle/StakedOracle.slx", "abi/StakedOracle.abi.json", ORACLE_ENTRY_IDS),
     ("contracts/vault/VaultEngine.slx", "abi/VaultEngine.abi.json", VAULT_ENTRY_IDS),
+    ("contracts/psm/PegStabilityModule.slx", "abi/PegStabilityModule.abi.json", PSM_ENTRY_IDS),
+    ("contracts/mixer/PrivacyMixerAsset.slx", "abi/PrivacyMixerAsset.abi.json", MIXER_ASSET_ENTRY_IDS),
     ("contracts/revenue/FeeRouter.slx", "abi/FeeRouter.abi.json", FEE_ROUTER_ENTRY_IDS),
     ("contracts/governance/Governance.slx", "abi/Governance.abi.json", GOVERNANCE_ENTRY_IDS),
     ("contracts/chat/VaultChat.slx", "abi/VaultChat.abi.json", CHAT_ENTRY_IDS),
@@ -55,6 +59,11 @@ GOV_ACTION_SIGNATURES = {
     ("contracts/vault/VaultEngine.slx", "gov_set_oracle"): ["Hash", "u64"],
     ("contracts/vault/VaultEngine.slx", "gov_set_fee_router"): ["Hash"],
     ("contracts/vault/VaultEngine.slx", "gov_trigger_shutdown"): ["u64"],
+    ("contracts/vault/VaultEngine.slx", "gov_set_psm"): ["Hash", "u64"],
+    ("contracts/psm/PegStabilityModule.slx", "gov_configure_asset"): ["Hash", "u64", "bool"],
+    ("contracts/psm/PegStabilityModule.slx", "gov_set_fees"): ["u64", "u64"],
+    ("contracts/psm/PegStabilityModule.slx", "gov_set_paused"): ["bool"],
+    ("contracts/psm/PegStabilityModule.slx", "gov_set_fee_router"): ["Hash"],
     ("contracts/revenue/FeeRouter.slx", "gov_set_splits"): ["u64", "u64", "u64", "u64"],
     ("contracts/revenue/FeeRouter.slx", "gov_spend_treasury"): ["Address", "u64", "bool"],
     ("contracts/revenue/FeeRouter.slx", "gov_deploy_buffer"): ["Hash", "u64", "bool"],
@@ -77,7 +86,7 @@ def decl_order(src: str) -> list[str]:
 
 
 def main() -> int:
-    print("CORE PARITY VERIFIER (6 contracts <-> ABIs <-> SDK <-> Governance ACT_*)")
+    print("CORE PARITY VERIFIER (8 contracts <-> ABIs <-> SDK <-> Governance ACT_*)")
     print("1. Three-way ABI / declaration order / SDK entry-ID parity")
     for src_rel, abi_rel, sdk_ids in CONTRACTS:
         src = (REPO / src_rel).read_text(encoding="utf-8")
@@ -97,7 +106,7 @@ def main() -> int:
                 abi_names = [p["name"] for p in e["params"]]
                 check(p_names == abi_names,
                       f"{abi_rel}: {e['name']} params {abi_names} != source {p_names}")
-    print("  checked 6 contracts x (source + ABI + SDK)")
+    print(f"  checked {len(CONTRACTS)} contracts x (source + ABI + SDK)")
 
     print("2. Governance typed gov_* pub fn signature parity")
     for (src_rel, fn_name), want_types in GOV_ACTION_SIGNATURES.items():
@@ -119,10 +128,20 @@ def main() -> int:
     check("GOP_CANCEL_PROP" in gov_src, "Governance missing quorum-gated cancel")
     check("EV_CANCELLED" in gov_src and "proposer" in gov_src, "Governance cancel_proposal check missing")
 
+    print("4. PegStabilityModule <-> VaultEngine cross-call chunk parity")
+    ve_order = decl_order((REPO / "contracts/vault/VaultEngine.slx").read_text(encoding="utf-8"))
+    psm_src = (REPO / "contracts/psm/PegStabilityModule.slx").read_text(encoding="utf-8")
+    m_mint = re.search(r"const CHUNK_VAULT_PSM_MINT:\s*u16\s*=\s*(\d+)u16", psm_src)
+    m_burn = re.search(r"const CHUNK_VAULT_PSM_BURN:\s*u16\s*=\s*(\d+)u16", psm_src)
+    check(m_mint is not None and int(m_mint.group(1)) == ve_order.index("psm_mint"),
+          f"PSM CHUNK_VAULT_PSM_MINT mismatch vs VaultEngine psm_mint={ve_order.index('psm_mint')}")
+    check(m_burn is not None and int(m_burn.group(1)) == ve_order.index("psm_burn"),
+          f"PSM CHUNK_VAULT_PSM_BURN mismatch vs VaultEngine psm_burn={ve_order.index('psm_burn')}")
+
     if FAILS:
         print(f"\nCORE PARITY FAILED: {len(FAILS)} issue(s)")
         return 1
-    print("\nCORE PARITY OK — all 6 core contracts, ABIs, SDK tables, and gov_* wiring match.")
+    print(f"\nCORE PARITY OK — all {len(CONTRACTS)} core contracts, ABIs, SDK tables, PSM cross-calls, and gov_* wiring match.")
     return 0
 
 

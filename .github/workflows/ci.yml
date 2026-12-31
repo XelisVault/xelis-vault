@@ -10,7 +10,7 @@
 #                 numbering, and the mixer keeps ZERO inter-contract calls
 #   tests       : pytest functional suite (sanity placeholder included so the
 #                 job is never empty)
-#   structure   : repo layout (10 active families), no legacy imports, no secrets, no blobs
+#   structure   : repo layout (11 active families incl. psm), no legacy imports, no secrets, no blobs
 # ============================================================================
 name: strict-ci
 

@@ -1,0 +1,425 @@
+// ============================================================================
+// PegStabilityModule v1.0.0 — XelisVault Protocol
+// ============================================================================
+// Censorship-resistant 1:1 Peg Stability Module (PSM) for xUSD on XELIS
+// (ContractVersion::V1).
+//
+// Users can swap governance-whitelisted 8-decimal decentralized reserve assets
+// (e.g., bridged DAI / LUSD) 1:1 for xUSD up to strict per-asset and global
+// VaultEngine debt ceilings, and redeem xUSD 1:1 back to the reserve asset at
+// any time.
+//
+// SECURITY INVARIANTS:
+//   * STRICT 1:1 RESERVE BACKING: backed reserve (`a:<hex>:bk`) increases by
+//     exact received reserve deposit and decreases by exact burned/returned
+//     net amount. Fees are retained in xUSD and forwarded only to FeeRouter.
+//   * DUAL DEBT CEILINGS: every mint enforces BOTH per-asset `cl` here AND
+//     `PSM_CEILING_KEY` inside VaultEngine v5.2. External reserve risk can
+//     never compromise XEL-backed CDP solvency.
+//   * UNGATED EXIT: `swap_xusd_for_reserve` works even when paused or when an
+//     asset is disabled for new mints, and VaultEngine.psm_burn works even
+//     during emergency pause or Global Settlement.
+//   * ZERO RUG SWITCH: no admin withdraw function exists for reserve assets.
+//   * ALL `entry` functions strictly return 0 (XELIS XVM rollback rule).
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+//    0   constructor                 1   only_bootstrap              2   only_gov
+//    3   enter_guard                 4   exit_guard                  5   checked_add
+//    6   asset_key                   7   set_vault_engine            8   set_fee_router
+//    9   set_governance              10  configure_asset             11  set_fees
+//    12  lock_governance             13  swap_reserve_for_xusd       14  swap_xusd_for_reserve
+//    15  flush_fees                  16  gov_configure_asset         17  gov_set_fees
+//    18  gov_set_paused              19  gov_set_fee_router          20  get_asset_info
+//    21  get_stats                   22  get_version
+// ============================================================================
+
+const VERSION: string = "PegStabilityModule v1.0.0"
+
+// VaultEngine v5.2.0 cross-call chunk IDs (verified by scripts/verify_core_parity.py)
+const CHUNK_VAULT_PSM_MINT: u16 = 70u16
+const CHUNK_VAULT_PSM_BURN: u16 = 71u16
+
+const MAX_FEE_BPS: u64 = 500
+const DEFAULT_FEE_IN_BPS: u64 = 10
+const DEFAULT_FEE_OUT_BPS: u64 = 10
+const BPS_SCALE: u128 = 10000u128
+const U64_MAX_128: u128 = 18446744073709551615u128
+
+// Storage keys
+const ADMIN_KEY: string = "adm"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
+const VAULT_KEY: string = "vle"
+const XUSD_ASSET_KEY: string = "xua"
+const FEE_ROUTER_KEY: string = "frt"
+const PAUSED_KEY: string = "pz"
+const LOCK_KEY: string = "rlk"
+const FEE_IN_BPS_KEY: string = "fib"
+const FEE_OUT_BPS_KEY: string = "fob"
+const TOTAL_MINTED_KEY: string = "tmm"
+const FEES_XUSD_KEY: string = "fxu"
+const ASSET_PREFIX: string = "a:"
+
+// Events
+const EV_VAULT_SET: u64 = 1
+const EV_ROUTER_SET: u64 = 2
+const EV_GOV_SET: u64 = 3
+const EV_GOV_LOCKED: u64 = 4
+const EV_ASSET_CONFIGURED: u64 = 5
+const EV_FEES_SET: u64 = 6
+const EV_SWAP_IN: u64 = 7
+const EV_SWAP_OUT: u64 = 8
+const EV_FEES_FLUSHED: u64 = 9
+const EV_PAUSED: u64 = 10
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    s.store(ADMIN_KEY, deployer)
+    s.store(GOV_LOCKED_KEY, false)
+    s.store(PAUSED_KEY, false)
+    s.store(LOCK_KEY, false)
+    s.store(FEE_IN_BPS_KEY, DEFAULT_FEE_IN_BPS)
+    s.store(FEE_OUT_BPS_KEY, DEFAULT_FEE_OUT_BPS)
+    s.store(TOTAL_MINTED_KEY, 0u64)
+    s.store(FEES_XUSD_KEY, 0u64)
+    return 0
+}
+
+// 1. Bootstrap deployer guard (active only before lock_governance)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    require(s.load(GOV_LOCKED_KEY).unwrap_or(false) == false, "locked")
+    let adm_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(adm_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some() && caller_opt.expect("guarded") == adm_opt.expect("guarded"), "notauth")
+}
+
+// 2. Governance guard (strictly get_contract_caller() == GOV_KEY once locked)
+fn only_gov() {
+    let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
+    let adm_opt: optional<Address> = s.load(ADMIN_KEY)
+    let caller_opt: optional<Address> = get_caller()
+    require(adm_opt.is_some() && caller_opt.is_some() && caller_opt.expect("guarded") == adm_opt.expect("guarded"), "notgov")
+}
+
+// 3. Reentrancy guard enter
+fn enter_guard() {
+    let s: Storage = Storage::new()
+    require(s.load(LOCK_KEY).unwrap_or(false) == false, "reentrant")
+    s.store(LOCK_KEY, true)
+}
+
+// 4. Reentrancy guard exit
+fn exit_guard() {
+    Storage::new().store(LOCK_KEY, false)
+}
+
+// 5. Overflow-checked u64 addition
+fn checked_add(a: u64, b: u64) -> u64 {
+    let wide: u128 = (a as u128) + (b as u128)
+    require(wide <= U64_MAX_128, "ovf")
+    return wide as u64
+}
+
+// 6. Per-asset storage key helper
+fn asset_key(asset: Hash, field: string) -> string {
+    return ASSET_PREFIX + asset.to_hex() + ":" + field
+}
+
+// 7. Bootstrap: set VaultEngine contract hash and native xUSD asset hash
+entry set_vault_engine(vault: Hash, xusd: Hash) -> u64 {
+    only_bootstrap()
+    require(vault != Hash::zero(), "badvault")
+    require(xusd != Hash::zero(), "badxusd")
+    require(xusd != get_xelis_asset(), "badxusd")
+    let s: Storage = Storage::new()
+    s.store(VAULT_KEY, vault)
+    s.store(XUSD_ASSET_KEY, xusd)
+    fire_rpc_event(EV_VAULT_SET, [vault.to_hex(), xusd.to_hex()])
+    return 0
+}
+
+// 8. Bootstrap: set FeeRouter contract hash
+entry set_fee_router(router: Hash) -> u64 {
+    only_bootstrap()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    fire_rpc_event(EV_ROUTER_SET, [router.to_hex()])
+    return 0
+}
+
+// 9. Bootstrap: set Governance contract hash
+entry set_governance(gov: Hash) -> u64 {
+    only_bootstrap()
+    require(gov != Hash::zero(), "badgov")
+    Storage::new().store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 10. Bootstrap: whitelist or adjust a reserve asset and its hard debt ceiling
+entry configure_asset(asset: Hash, ceiling: u64, enabled: bool) -> u64 {
+    only_bootstrap()
+    require(asset != Hash::zero(), "badasset")
+    require(asset != get_xelis_asset(), "badasset")
+    let s: Storage = Storage::new()
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if xusd_opt.is_some() {
+        require(asset != xusd_opt.expect("guarded"), "badasset")
+    }
+    s.store(asset_key(asset, "cl"), ceiling)
+    s.store(asset_key(asset, "en"), enabled)
+    fire_rpc_event(EV_ASSET_CONFIGURED, [asset.to_hex(), ceiling.to_string(10u32), enabled ? "true" : "false"])
+    return 0
+}
+
+// 11. Bootstrap: set swap-in / swap-out fees (capped at MAX_FEE_BPS)
+entry set_fees(fee_in_bps: u64, fee_out_bps: u64) -> u64 {
+    only_bootstrap()
+    require(fee_in_bps <= MAX_FEE_BPS, "badfee")
+    require(fee_out_bps <= MAX_FEE_BPS, "badfee")
+    let s: Storage = Storage::new()
+    s.store(FEE_IN_BPS_KEY, fee_in_bps)
+    s.store(FEE_OUT_BPS_KEY, fee_out_bps)
+    fire_rpc_event(EV_FEES_SET, [fee_in_bps.to_string(10u32), fee_out_bps.to_string(10u32)])
+    return 0
+}
+
+// 12. Permanently lock governance (removes EOA bootstrap override forever)
+entry lock_governance() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    require(s.load(VAULT_KEY).is_some(), "novault")
+    require(s.load(XUSD_ASSET_KEY).is_some(), "noxusd")
+    s.store(GOV_LOCKED_KEY, true)
+    s.delete(ADMIN_KEY)
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    return 0
+}
+
+// 13. Swap whitelisted reserve asset 1:1 for newly minted xUSD (minus fee_in_bps)
+entry swap_reserve_for_xusd(asset: Hash) -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(s.load(PAUSED_KEY).unwrap_or(false) == false, "paused")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let vault_opt: optional<Hash> = s.load(VAULT_KEY)
+    require(vault_opt.is_some(), "novault")
+    let vault: Hash = vault_opt.expect("guarded")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd: Hash = xusd_opt.expect("guarded")
+
+    require(s.load(asset_key(asset, "en")).unwrap_or(false), "disabled")
+    let dep: u64 = get_deposit_for_asset(asset).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let cur_bk: u64 = s.load(asset_key(asset, "bk")).unwrap_or(0)
+    let ceil: u64 = s.load(asset_key(asset, "cl")).unwrap_or(0)
+    let new_bk: u64 = checked_add(cur_bk, dep)
+    require(new_bk <= ceil, "aceil")
+
+    let fee_bps: u64 = s.load(FEE_IN_BPS_KEY).unwrap_or(DEFAULT_FEE_IN_BPS)
+    let fee: u64 = (((dep as u128) * (fee_bps as u128)) / BPS_SCALE) as u64
+    let out_xusd: u64 = dep - fee
+    require(out_xusd > 0, "dust")
+
+    require(is_contract_callable(vault, CHUNK_VAULT_PSM_MINT), "txperm")
+    let v_opt: optional<Contract> = Contract::new(vault)
+    require(v_opt.is_some(), "novault")
+    let v: Contract = v_opt.expect("guarded")
+
+    s.store(asset_key(asset, "bk"), new_bk)
+    s.store(TOTAL_MINTED_KEY, checked_add(s.load(TOTAL_MINTED_KEY).unwrap_or(0), dep))
+    if fee > 0 {
+        s.store(FEES_XUSD_KEY, checked_add(s.load(FEES_XUSD_KEY).unwrap_or(0), fee))
+    }
+
+    let mint_res: u64 = v.call(CHUNK_VAULT_PSM_MINT, [dep], {})
+    require(mint_res == 0, "mintfail")
+
+    require(get_balance_for_asset(asset).unwrap_or(0) >= new_bk, "insolvent")
+    let ok_tx: bool = transfer(caller, out_xusd, xusd)
+    require(ok_tx, "txfail")
+
+    fire_rpc_event(EV_SWAP_IN, [asset.to_hex(), dep.to_string(10u32), out_xusd.to_string(10u32), fee.to_string(10u32)])
+    emit_event(EV_SWAP_IN, [dep, out_xusd, fee])
+    exit_guard()
+    return 0
+}
+
+// 14. Redeem xUSD 1:1 for reserve asset (UNGATED exit — works when paused or disabled)
+entry swap_xusd_for_reserve(asset: Hash) -> u64 {
+    enter_guard()
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let vault_opt: optional<Hash> = s.load(VAULT_KEY)
+    require(vault_opt.is_some(), "novault")
+    let vault: Hash = vault_opt.expect("guarded")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd: Hash = xusd_opt.expect("guarded")
+
+    let dep: u64 = get_deposit_for_asset(xusd).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let fee_bps: u64 = s.load(FEE_OUT_BPS_KEY).unwrap_or(DEFAULT_FEE_OUT_BPS)
+    let fee: u64 = (((dep as u128) * (fee_bps as u128)) / BPS_SCALE) as u64
+    let net: u64 = dep - fee
+    require(net > 0, "dust")
+
+    let cur_bk: u64 = s.load(asset_key(asset, "bk")).unwrap_or(0)
+    require(cur_bk >= net, "nores")
+    let cur_tm: u64 = s.load(TOTAL_MINTED_KEY).unwrap_or(0)
+    require(cur_tm >= net, "accerr")
+    require(get_balance_for_asset(asset).unwrap_or(0) >= net, "nores")
+
+    require(is_contract_callable(vault, CHUNK_VAULT_PSM_BURN), "txperm")
+    let v_opt: optional<Contract> = Contract::new(vault)
+    require(v_opt.is_some(), "novault")
+    let v: Contract = v_opt.expect("guarded")
+
+    s.store(asset_key(asset, "bk"), cur_bk - net)
+    s.store(TOTAL_MINTED_KEY, cur_tm - net)
+    if fee > 0 {
+        s.store(FEES_XUSD_KEY, checked_add(s.load(FEES_XUSD_KEY).unwrap_or(0), fee))
+    }
+
+    let deposits: map<Hash, u64> = {}
+    deposits.insert(xusd, net)
+    let burn_res: u64 = v.call(CHUNK_VAULT_PSM_BURN, [net], deposits)
+    require(burn_res == 0, "burnfail")
+
+    let ok_tx: bool = transfer(caller, net, asset)
+    require(ok_tx, "txfail")
+
+    fire_rpc_event(EV_SWAP_OUT, [asset.to_hex(), dep.to_string(10u32), net.to_string(10u32), fee.to_string(10u32)])
+    emit_event(EV_SWAP_OUT, [dep, net, fee])
+    exit_guard()
+    return 0
+}
+
+// 15. Permissionless flush of accrued xUSD swap fees to FeeRouter
+entry flush_fees() -> u64 {
+    let s: Storage = Storage::new()
+    let router_opt: optional<Hash> = s.load(FEE_ROUTER_KEY)
+    require(router_opt.is_some(), "norouter")
+    let router: Hash = router_opt.expect("guarded")
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd: Hash = xusd_opt.expect("guarded")
+
+    let fu: u64 = s.load(FEES_XUSD_KEY).unwrap_or(0)
+    let bal: u64 = get_balance_for_asset(xusd).unwrap_or(0)
+    let sent: u64 = fu < bal ? fu : bal
+    require(sent > 0, "nofees")
+
+    s.store(FEES_XUSD_KEY, fu - sent)
+    let ok: bool = transfer_contract(router, sent, xusd)
+    require(ok, "txfail")
+
+    fire_rpc_event(EV_FEES_FLUSHED, [router.to_hex(), sent.to_string(10u32)])
+    emit_event(EV_FEES_FLUSHED, [sent])
+    return 0
+}
+
+// 16. Governance: configure reserve asset ceiling and enable flag (ACT_HASH_U64_BOOL)
+pub fn gov_configure_asset(asset: Hash, ceiling: u64, enabled: bool) -> u64 {
+    only_gov()
+    require(asset != Hash::zero(), "badasset")
+    require(asset != get_xelis_asset(), "badasset")
+    let s: Storage = Storage::new()
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    if xusd_opt.is_some() {
+        require(asset != xusd_opt.expect("guarded"), "badasset")
+    }
+    s.store(asset_key(asset, "cl"), ceiling)
+    s.store(asset_key(asset, "en"), enabled)
+    fire_rpc_event(EV_ASSET_CONFIGURED, [asset.to_hex(), ceiling.to_string(10u32), enabled ? "true" : "false"])
+    return 0
+}
+
+// 17. Governance: update swap fees (ACT_TWO_U64)
+pub fn gov_set_fees(fee_in_bps: u64, fee_out_bps: u64) -> u64 {
+    only_gov()
+    require(fee_in_bps <= MAX_FEE_BPS, "badfee")
+    require(fee_out_bps <= MAX_FEE_BPS, "badfee")
+    let s: Storage = Storage::new()
+    s.store(FEE_IN_BPS_KEY, fee_in_bps)
+    s.store(FEE_OUT_BPS_KEY, fee_out_bps)
+    fire_rpc_event(EV_FEES_SET, [fee_in_bps.to_string(10u32), fee_out_bps.to_string(10u32)])
+    return 0
+}
+
+// 18. Governance/Guardian: pause or unpause new reserve -> xUSD mints (ACT_BOOL)
+pub fn gov_set_paused(paused: bool) -> u64 {
+    only_gov()
+    Storage::new().store(PAUSED_KEY, paused)
+    fire_rpc_event(EV_PAUSED, [paused ? "true" : "false"])
+    emit_event(EV_PAUSED, [paused ? 1u64 : 0u64])
+    return 0
+}
+
+// 19. Governance: update FeeRouter target (ACT_HASH)
+pub fn gov_set_fee_router(router: Hash) -> u64 {
+    only_gov()
+    require(router != Hash::zero(), "badrouter")
+    Storage::new().store(FEE_ROUTER_KEY, router)
+    fire_rpc_event(EV_ROUTER_SET, [router.to_hex()])
+    return 0
+}
+
+// 20. View reserve asset info (enabled, backed, ceiling)
+pub fn get_asset_info(asset: Hash) -> (bool, u64, u64) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(asset_key(asset, "en")).unwrap_or(false),
+        s.load(asset_key(asset, "bk")).unwrap_or(0),
+        s.load(asset_key(asset, "cl")).unwrap_or(0)
+    )
+}
+
+// 21. View PSM aggregate stats (total_minted, fees_xusd, fee_in_bps, fee_out_bps, paused, gov_locked)
+pub fn get_stats() -> (u64, u64, u64, u64, bool, bool) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(TOTAL_MINTED_KEY).unwrap_or(0),
+        s.load(FEES_XUSD_KEY).unwrap_or(0),
+        s.load(FEE_IN_BPS_KEY).unwrap_or(DEFAULT_FEE_IN_BPS),
+        s.load(FEE_OUT_BPS_KEY).unwrap_or(DEFAULT_FEE_OUT_BPS),
+        s.load(PAUSED_KEY).unwrap_or(false),
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    )
+}
+
+// 22. Version
+pub fn get_version() -> string {
+    return VERSION
+}

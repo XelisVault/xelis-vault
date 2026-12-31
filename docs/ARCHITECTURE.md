@@ -18,22 +18,24 @@ v13 takes the opposite bet:
 ```
 contracts/
   launchpad/VaultLaunch.slx    the launchpad (active product, self-contained)
-  dex/LaunchDEX.slx            the AMM (v2.0.0: proportional LP minting fix, launchpad-pinned + open seeding)
+  dex/LaunchDEX.slx            the AMM (v2.0.0: proportional LP minting fix, launchpad-pinned + open seeding incl. XEL/xUSD)
   community/CommunityLaunch.slx  the permissionless community-coin factory (v1.0.1)
-  mixer/PrivacyMixerV6.slx     the privacy pool (v6.1.1: Ristretto255 fixed-base DLEQ ring dead-drop, LIVE mainnet)
+  mixer/PrivacyMixerV6.slx     the privacy pool (v6.2.1: Ristretto255 fixed-base DLEQ ring dead-drop, LIVE mainnet)
+  mixer/PrivacyMixerAsset.slx  xUSD & confidential-asset privacy pools (v1.0.0: asset-bound Merlin v3 transcripts, 0 cross-calls)
   mixer/superseded/            archived V4 & V5 (historical reference + R11 regression corpus)
-  token/VLTAsset.slx           native fixed-supply 10M VLT issuer + immutable genesis + cliff/linear vesting (v1.0.0)
-  oracle/StakedOracle.slx      stake-weighted median + 3-cycle TWAP oracle + ScheduledExecution (v3.0.0)
-  vault/VaultEngine.slx        CDP engine + native xUSD + O(1) Stability Pool + redistribution + Global Settlement (v5.0.0)
-  revenue/FeeRouter.slx        4-way XEL/xUSD revenue splitter (45/25/15/15) + DAO treasury/buffer (v1.0.0)
-  governance/Governance.slx    veVLT real-yield staking + checkpointed voting + typed timelock + multisig (v3.0.0)
-  chat/VaultChat.slx           zero-custody identity registry + sealed dead-drop mailbox (v2.0.1)
+  token/VLTAsset.slx           native fixed-supply 10M VLT issuer + immutable genesis + cliff/linear vesting (v1.1.0)
+  oracle/StakedOracle.slx      stake-weighted median + 3-cycle TWAP oracle + ScheduledExecution (v3.1.0)
+  vault/VaultEngine.slx        CDP engine + native xUSD + O(1) Stability Pool + Global Settlement + PSM hooks (v5.2.0)
+  psm/PegStabilityModule.slx   1:1 xUSD Peg Stability Module with dual debt ceilings & ungated exit (v1.0.0)
+  revenue/FeeRouter.slx        4-way XEL/xUSD revenue splitter (45/25/15/15) + DAO treasury/buffer (v1.1.0)
+  governance/Governance.slx    veVLT real-yield staking + checkpointed voting + typed timelock + multisig (v3.1.0)
+  chat/VaultChat.slx           zero-custody identity registry + sealed dead-drop mailbox (v2.1.0)
 abi/                           transaction-facing entry tables (compile artifacts, CI-pinned)
 sdk/xvault/                    Python CLI + SDK (incl. chat.py X3DH/DR, mixer_v6.py, protocol.py entry IDs)
 sdk/xvm-tests/                 Rust XVM end-to-end integration test suite (silex-cli v1.1.0 library)
 scripts/                       CI tooling: linter (R1-R12), chunk-id verifier, compile check, parity & structure checks
 tests/                         reference tests (Python <-> contract parity + economic fuzzers)
-docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / TOKEN / ORACLE / VAULT / FEES / CHAT / GOVERNANCE / SECURITY / ARCHITECTURE
+docs/                          LAUNCHPAD / DEX / COMMUNITY_LAUNCH / MIXER / MIXER_ASSET / TOKEN / ORACLE / VAULT / PSM / FEES / CHAT / GOVERNANCE / SECURITY / ARCHITECTURE
 legacy/                        the 51 v12 contracts, archived read-only
 .github/workflows/ci.yml       strict CI: lint + chunks + compile + parity + tests + xvm-integration + structure + audits
 ```

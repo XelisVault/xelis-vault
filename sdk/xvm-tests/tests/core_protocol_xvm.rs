@@ -791,3 +791,257 @@ async fn xelis_126_v7_events_commit_reveal_and_block_end_sched() -> anyhow::Resu
     let _ = ExitValue::ExitCode(0);
     Ok(())
 }
+
+#[tokio::test]
+async fn psm_1to1_mint_redeem_ceiling_and_shutdown_isolation() -> anyhow::Result<()> {
+    let deployer = addr(&KeyPair::new());
+    let alice = addr(&KeyPair::new());
+    let bob = addr(&KeyPair::new());
+
+    let h_orc = Hash::new([0x22; 32]);
+    let h_ve = Hash::new([0x33; 32]);
+    let h_fr = Hash::new([0x44; 32]);
+    let h_gov = Hash::new([0x55; 32]);
+    let h_psm = Hash::new([0x77; 32]);
+    let h_dai = Hash::new([0xda; 32]);
+    let h_lusd = Hash::new([0xdb; 32]);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 299,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    for (ah, name, ticker) in [(&h_dai, "Bridged DAI", "DAI"), (&h_lusd, "Bridged LUSD", "LUSD")] {
+        storage.assets.insert(
+            ah.clone(),
+            AssetState {
+                data: AssetData::new(8, name.into(), ticker.into(), MaxSupplyMode::None, AssetOwner::None),
+                circulating_supply: 1_000_000 * ONE,
+            },
+        );
+    }
+    for a in [&deployer, &alice, &bob] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [
+                    (XELIS_ASSET, AccountBalance::Amount(5_000 * ONE)),
+                    (h_dai.clone(), AccountBalance::Amount(20_000 * ONE)),
+                    (h_lusd.clone(), AccountBalance::Amount(20_000 * ONE)),
+                ].into(),
+            },
+        );
+    }
+    for (h, bal) in [(&h_orc, 5 * ONE), (&h_ve, 5 * ONE), (&h_fr, 2 * ONE), (&h_gov, 2 * ONE), (&h_psm, 5 * ONE)] {
+        storage.contracts.insert(h.clone(), ContractState {
+            balances: [(XELIS_ASSET, bal)].into(),
+            ..Default::default()
+        });
+    }
+
+    let make_contracts = || vec![
+        PlaybookContract { contract: h_orc.clone(), module: compile_file("contracts/oracle/StakedOracle.slx") },
+        PlaybookContract { contract: h_ve.clone(), module: compile_file("contracts/vault/VaultEngine.slx") },
+        PlaybookContract { contract: h_fr.clone(), module: compile_file("contracts/revenue/FeeRouter.slx") },
+        PlaybookContract { contract: h_gov.clone(), module: compile_file("contracts/governance/Governance.slx") },
+        PlaybookContract { contract: h_psm.clone(), module: compile_file("contracts/psm/PegStabilityModule.slx") },
+    ];
+
+    // Setup core + PSM with dual ceilings: DAI cap = 1,000, LUSD cap = 1,000, global VaultEngine PSM cap = 1,500
+    let pb_setup = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 300,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_orc, &deployer),
+                call_hook(&h_ve, &deployer),
+                call_hook(&h_fr, &deployer),
+                call_hook(&h_gov, &deployer),
+                call_hook(&h_psm, &deployer),
+                // Oracle feed 0 + 3 providers -> $2.00
+                call_entry(&h_orc, 32, &deployer, vec![ov_str("XEL/USD"), ov_u64(1_000_000), ov_u64(10_000_000_000), ov_u64(360)], vec![]),
+                call_entry(&h_orc, 15, &alice, vec![ov_addr(&alice)], vec![(XELIS_ASSET, 100 * ONE)]),
+                call_entry(&h_orc, 15, &bob, vec![ov_addr(&bob)], vec![(XELIS_ASSET, 100 * ONE)]),
+                call_entry(&h_orc, 15, &deployer, vec![ov_addr(&deployer)], vec![(XELIS_ASSET, 100 * ONE)]),
+                call_entry(&h_orc, 23, &alice, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                call_entry(&h_orc, 23, &bob, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                call_entry(&h_orc, 23, &deployer, vec![ov_u64(0), ov_u64(200_000_000)], vec![]),
+                // VaultEngine init_xusd + wire oracle/router/gov
+                call_entry(&h_ve, 30, &deployer, vec![ov_u64(42)], vec![(XELIS_ASSET, ONE)]),
+                call_entry(&h_ve, 31, &deployer, vec![ov_hash(&h_orc), ov_u64(0)], vec![]),
+                call_entry(&h_ve, 32, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                call_entry(&h_ve, 33, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                call_entry(&h_ve, 68, &deployer, vec![ov_hash(&h_psm), ov_u64(1_500 * ONE)], vec![]),
+            ],
+        }],
+    };
+    let out0 = pb_setup.execute(storage).await?;
+    for i in 0..17 {
+        assert_ok(&out0.report, 300, i, &format!("psm setup #{i}"));
+    }
+    let xusd = get_hash(&out0.storage, &h_ve, "xua");
+
+    // Aggregate oracle cycle 12 ($2.00) at topo 320, wire PSM, open CDP (200 XEL -> 100 xUSD), and test PSM
+    let pb_run = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 320,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_entry(&h_orc, 26, &alice, vec![ov_u64(0), ov_u64(12)], vec![]),
+                call_entry(&h_fr, 14, &deployer, vec![ov_hash(&h_orc), ov_hash(&xusd), ov_hash(&Hash::zero())], vec![]),
+                call_entry(&h_psm, 7, &deployer, vec![ov_hash(&h_ve), ov_hash(&xusd)], vec![]),
+                call_entry(&h_psm, 8, &deployer, vec![ov_hash(&h_fr)], vec![]),
+                call_entry(&h_psm, 9, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                call_entry(&h_psm, 10, &deployer, vec![ov_hash(&h_dai), ov_u64(1_000 * ONE), ov_bool(true)], vec![]),
+                call_entry(&h_psm, 10, &deployer, vec![ov_hash(&h_lusd), ov_u64(1_000 * ONE), ov_bool(true)], vec![]),
+                // Forbid configuring XEL or xUSD as reserve
+                call_entry(&h_psm, 10, &deployer, vec![ov_hash(&XELIS_ASSET), ov_u64(100 * ONE), ov_bool(true)], vec![]),
+                call_entry(&h_psm, 10, &deployer, vec![ov_hash(&xusd), ov_u64(100 * ONE), ov_bool(true)], vec![]),
+                // Alice opens CDP: 200 XEL ($400) -> borrows 100 xUSD
+                call_entry(&h_ve, 35, &alice, vec![], vec![(XELIS_ASSET, 200 * ONE)]),
+                call_entry(&h_ve, 37, &alice, vec![ov_u64(0), ov_u64(100 * ONE)], vec![]),
+                // Alice swaps 1,000 DAI -> 999 xUSD (1 xUSD fee retained in PSM)
+                call_entry(&h_psm, 13, &alice, vec![ov_hash(&h_dai)], vec![(h_dai.clone(), 1_000 * ONE)]),
+                // Per-asset DAI cap rejects +1 atomic
+                call_entry(&h_psm, 13, &alice, vec![ov_hash(&h_dai)], vec![(h_dai.clone(), 1)]),
+                // Global VaultEngine PSM cap (1,500) rejects 600 LUSD, accepts 500 LUSD
+                call_entry(&h_psm, 13, &bob, vec![ov_hash(&h_lusd)], vec![(h_lusd.clone(), 600 * ONE)]),
+                call_entry(&h_psm, 13, &bob, vec![ov_hash(&h_lusd)], vec![(h_lusd.clone(), 500 * ONE)]),
+                // Flush accrued xUSD fees (1.5 xUSD) to FeeRouter
+                call_entry(&h_psm, 15, &deployer, vec![], vec![]),
+                // Lock governance on PSM and trigger Global Settlement via Governance guardian op (fallback $2.00)
+                call_entry(&h_psm, 12, &deployer, vec![], vec![]),
+                call_entry(&h_gov, 29, &deployer, vec![ov_u8(8), ov_addr(&deployer), ov_hash(&h_ve), ov_u16(59), ov_u64(200_000_000)], vec![]),
+                call_entry(&h_gov, 31, &deployer, vec![ov_u64(0)], vec![]),
+                // Even AFTER VaultEngine shutdown, Alice MUST still redeem xUSD 1:1 from PSM!
+                call_entry(&h_psm, 14, &alice, vec![ov_hash(&h_dai)], vec![(xusd.clone(), 500 * ONE)]),
+            ],
+        }],
+    };
+    let out1 = pb_run.execute(out0.storage).await?;
+    for i in [0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 17, 18, 19] {
+        assert_ok(&out1.report, 320, i, &format!("psm run #{i}"));
+    }
+    assert_err(&out1.report, 320, 7, "forbid XEL reserve", "badasset");
+    assert_err(&out1.report, 320, 8, "forbid xUSD reserve", "badasset");
+    assert_err(&out1.report, 320, 12, "per-asset DAI cap", "aceil");
+    assert_err(&out1.report, 320, 13, "global VaultEngine PSM cap", "psmceil");
+
+    // Verify shutdown supply ISOLATION: VaultEngine sh_supply == 100 xUSD (CDP ONLY, excludes 1,500 PSM!)
+    assert_eq!(get_u64(&out1.storage, &h_ve, "shs"), 100 * ONE, "sh_supply must exclude PSM-minted xUSD");
+    assert_eq!(get_u64(&out1.storage, &h_ve, "pmm"), 1_500 * ONE - 499_500_000_00, "VaultEngine pmm must decrement on ungated psm_burn");
+    assert_eq!(get_u64(&out1.storage, &h_psm, "fxu"), 50_000_000, "0.10% exit fee retained in PSM");
+    println!("  OK   PegStabilityModule v1.0.0: 1:1 mint/burn, dual ceilings, FeeRouter flush & shutdown isolation verified!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn privacy_mixer_asset_xusd_lifecycle() -> anyhow::Result<()> {
+    let deployer = addr(&KeyPair::new());
+    let alice = addr(&KeyPair::new());
+    let h_pmx = Hash::new([0x88; 32]);
+    let h_xusd = Hash::new([0xc0; 32]);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 499,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    storage.assets.insert(
+        h_xusd.clone(),
+        AssetState {
+            data: AssetData::new(8, "XELIS USD".into(), "XUSD".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    for a in [&deployer, &alice] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [
+                    (XELIS_ASSET, AccountBalance::Amount(1_000 * ONE)),
+                    (h_xusd.clone(), AccountBalance::Amount(50_000 * ONE)),
+                ].into(),
+            },
+        );
+    }
+    storage.contracts.insert(h_pmx.clone(), ContractState {
+        balances: [(XELIS_ASSET, 5 * ONE)].into(),
+        ..Default::default()
+    });
+
+    let pk0 = KeyPair::new().get_public_key().compress().to_bytes()?;
+    let pk1 = KeyPair::new().get_public_key().compress().to_bytes()?;
+
+    let pb = Playbook {
+        contracts: vec![PlaybookContract {
+            contract: h_pmx.clone(),
+            module: compile_file("contracts/mixer/PrivacyMixerAsset.slx"),
+        }],
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 500,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_pmx, &deployer),
+                // Deposit before init_asset must fail
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk0)], vec![(h_xusd.clone(), 10 * ONE)]),
+                // init_asset with xUSD pools: 10 / 100 / 1,000 / 10,000 xUSD, max relayer fee 2 xUSD
+                call_entry(&h_pmx, 11, &deployer, vec![ov_hash(&h_xusd), ov_u64(10 * ONE), ov_u64(100 * ONE), ov_u64(1_000 * ONE), ov_u64(10_000 * ONE), ov_u64(2 * ONE)], vec![]),
+                // Second init_asset must revert (write-once)
+                call_entry(&h_pmx, 11, &deployer, vec![ov_hash(&h_xusd), ov_u64(10 * ONE), ov_u64(100 * ONE), ov_u64(1_000 * ONE), ov_u64(10_000 * ONE), ov_u64(2 * ONE)], vec![]),
+                // Valid 10 xUSD deposit
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk0)], vec![(h_xusd.clone(), 10 * ONE)]),
+                // Duplicate pubkey rejected
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk0)], vec![(h_xusd.clone(), 10 * ONE)]),
+                // Wrong denomination (15 xUSD) rejected
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk1)], vec![(h_xusd.clone(), 15 * ONE)]),
+                // Pause blocks new deposits; unpause re-enables; emergency_exit works
+                call_entry(&h_pmx, 14, &deployer, vec![], vec![]),
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk1)], vec![(h_xusd.clone(), 10 * ONE)]),
+                call_entry(&h_pmx, 15, &deployer, vec![], vec![]),
+                call_entry(&h_pmx, 12, &alice, vec![ov_bytes(&pk1)], vec![(h_xusd.clone(), 100 * ONE)]),
+                call_entry(&h_pmx, 16, &deployer, vec![], vec![]),
+                call_entry(&h_pmx, 22, &deployer, vec![], vec![]),
+            ],
+        }],
+    };
+    let out = pb.execute(storage).await?;
+    for i in [0, 2, 4, 7, 9, 10, 11, 12] {
+        assert_ok(&out.report, 500, i, &format!("pma #{i}"));
+    }
+    assert_err(&out.report, 500, 1, "deposit before init", "noinit");
+    assert_err(&out.report, 500, 3, "re-init rejected", "inited");
+    assert_err(&out.report, 500, 5, "duplicate pk rejected", "duppk");
+    assert_err(&out.report, 500, 6, "wrong denom rejected", "baddenom");
+    assert_err(&out.report, 500, 8, "deposit while paused", "paused");
+
+    assert_eq!(get_u64(&out.storage, &h_pmx, "pd"), 110 * ONE);
+    assert_eq!(get_u64(&out.storage, &h_pmx, "ni"), 2);
+    assert!(get_bool(&out.storage, &h_pmx, "em"));
+    println!("  OK   PrivacyMixerAsset v1.0.0: write-once xUSD init, deposits, guards, pause & emode verified!");
+    Ok(())
+}

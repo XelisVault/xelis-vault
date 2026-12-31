@@ -166,6 +166,22 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "permissionless circuit breaker by design: it can only freeze NEW "
         "deposits when balance < pending (releases remain open)"
     ),
+    ("PrivacyMixerAsset", "release"): (
+        "payout is cryptographically authorized and FRONT-RUN-PROOF via "
+        "fixed-base DLEQ linkable ring signature on Ristretto255: contract "
+        "hash, asset hash, denomination, recipient, key_image, and ring members "
+        "are all bound in the Merlin Transcript; double-spends are blocked by "
+        "the key_image nullifier and the caller only ever receives the capped bounty"
+    ),
+    ("PrivacyMixerAsset", "raise_alarm"): (
+        "permissionless circuit breaker by design: it can only freeze NEW "
+        "deposits when balance(asset) < pending (releases remain open)"
+    ),
+    ("PegStabilityModule", "flush_fees"): (
+        "permissionless fee forwarder: sends accrued xUSD swap fees "
+        "(double-capped by get_balance_for_asset(xusd)) only to FeeRouter; "
+        "never touches any reserve asset"
+    ),
     ("StakedOracle", "submit_price"): (
         "authorized by active staked-provider membership (or delegated hot feeder "
         "mapped via pfo:) and min_stake check; bounded to [min_price, max_price] "

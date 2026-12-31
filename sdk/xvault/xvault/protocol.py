@@ -348,6 +348,36 @@ VAULT_ENTRY_IDS = {
     "flush_fees": 48,
     "fund_ops": 51,
     "arm_oracle_listener": 52,
+    "set_psm": 68,
+}
+
+PSM_CONTRACT = "PegStabilityModule"
+PSM_ENTRY_IDS = {
+    "set_vault_engine": 7,
+    "set_fee_router": 8,
+    "set_governance": 9,
+    "configure_asset": 10,
+    "set_fees": 11,
+    "lock_governance": 12,
+    "swap_reserve_for_xusd": 13,
+    "swap_xusd_for_reserve": 14,
+    "flush_fees": 15,
+}
+
+MIXER_ASSET_CONTRACT = "PrivacyMixerAsset"
+MIXER_ASSET_ENTRY_IDS = {
+    "init_asset": 11,
+    "deposit": 12,
+    "release": 13,
+    "pause": 14,
+    "unpause": 15,
+    "emergency_exit": 16,
+    "raise_alarm": 17,
+    "set_fee_bps": 18,
+    "set_cooldown": 19,
+    "set_fee_recipient": 20,
+    "claim_fees": 21,
+    "renounce_ownership": 22,
 }
 
 FEE_ROUTER_CONTRACT = "FeeRouter"

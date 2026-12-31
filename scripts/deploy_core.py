@@ -42,6 +42,8 @@ from xvault.protocol import (  # noqa: E402
     GOVERNANCE_ENTRY_IDS,
     NETWORKS,
     ORACLE_ENTRY_IDS,
+    PSM_ENTRY_IDS,
+    MIXER_ASSET_ENTRY_IDS,
     VAULT_ENTRY_IDS,
     VLT_ASSET_ENTRY_IDS,
     WalletClient,
@@ -62,6 +64,8 @@ CONTRACT_SOURCES = {
     "FeeRouter": REPO_ROOT / "contracts/revenue/FeeRouter.slx",
     "Governance": REPO_ROOT / "contracts/governance/Governance.slx",
     "VaultChat": REPO_ROOT / "contracts/chat/VaultChat.slx",
+    "PegStabilityModule": REPO_ROOT / "contracts/psm/PegStabilityModule.slx",
+    "PrivacyMixerAsset": REPO_ROOT / "contracts/mixer/PrivacyMixerAsset.slx",
 }
 
 ASSET_CREATE_DEPOSIT_XEL = 100_000_000  # 1.0 XEL earmarked (unused refunded by Asset::create delta)
@@ -253,6 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--genesis-plan", type=Path, default=None)
     ap.add_argument("--finalize-genesis", action="store_true")
     ap.add_argument("--lock-governance", action="store_true")
+    ap.add_argument("--with-psm", action="store_true", help="Also deploy and wire PegStabilityModule v1.0.0")
+    ap.add_argument("--psm-global-ceiling", type=int, default=10_000_000_000_000, help="VaultEngine global PSM ceiling in atomic xUSD (default 100k xUSD)")
+    ap.add_argument("--with-xusd-mixer", action="store_true", help="Also deploy PrivacyMixerAsset v1.0.0 bound to xUSD (10/100/1000/10000)")
     ap.add_argument("--confirm-mainnet", action="store_true")
     ap.add_argument("--compile-check", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -399,6 +406,29 @@ def main(argv: list[str] | None = None) -> int:
     run_call("vault_set_governance", vault_c, VAULT_ENTRY_IDS["set_governance"], [val_hash(gov_c)])
     run_call("fee_router_set_governance", frt_c, FEE_ROUTER_ENTRY_IDS["set_governance"], [val_hash(gov_c)])
 
+    # 3b. Optional PegStabilityModule v1.0.0 & PrivacyMixerAsset (xUSD)
+    psm_c: Optional[str] = None
+    if args.with_psm:
+        psm_c = run_deploy("PegStabilityModule")
+        run_call("psm_set_vault_engine", psm_c, PSM_ENTRY_IDS["set_vault_engine"], [val_hash(vault_c), val_hash(xusd_asset)])
+        run_call("psm_set_fee_router", psm_c, PSM_ENTRY_IDS["set_fee_router"], [val_hash(frt_c)])
+        run_call("psm_set_governance", psm_c, PSM_ENTRY_IDS["set_governance"], [val_hash(gov_c)])
+        run_call("vault_set_psm", vault_c, VAULT_ENTRY_IDS["set_psm"], [val_hash(psm_c), val_u64(args.psm_global_ceiling)])
+
+    if args.with_xusd_mixer:
+        pmx_c = run_deploy("PrivacyMixerAsset")
+        run_call(
+            "xusd_mixer_init", pmx_c, MIXER_ASSET_ENTRY_IDS["init_asset"],
+            [
+                val_hash(xusd_asset),
+                val_u64(10 * ONE),
+                val_u64(100 * ONE),
+                val_u64(1_000 * ONE),
+                val_u64(10_000 * ONE),
+                val_u64(2 * ONE),
+            ],
+        )
+
     # 4. Optional genesis allocations
     if genesis_plan:
         for i, v in enumerate(genesis_plan.get("vestings") or []):
@@ -451,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
         run_call("lock_gov_StakedOracle", orc_c, ORACLE_ENTRY_IDS["lock_governance"], [])
         run_call("lock_gov_VaultEngine", vault_c, VAULT_ENTRY_IDS["lock_governance"], [])
         run_call("lock_gov_FeeRouter", frt_c, FEE_ROUTER_ENTRY_IDS["lock_governance"], [])
+        if psm_c is not None:
+            run_call("lock_gov_PegStabilityModule", psm_c, PSM_ENTRY_IDS["lock_governance"], [])
         state.governance_locked = True
         state.save(state_path)
 
