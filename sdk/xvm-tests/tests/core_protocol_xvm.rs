@@ -185,6 +185,13 @@ fn get_hash(storage: &JsonStorage, contract: &Hash, key: &str) -> Hash {
     }
 }
 
+fn get_acct_bal(storage: &JsonStorage, who: &Address, asset: &Hash) -> u64 {
+    match storage.accounts[&who.to_string()].balances.get(asset) {
+        Some(AccountBalance::Amount(v)) => *v,
+        other => panic!("account {} asset {:?} expected Amount, got {:?}", who, asset, other),
+    }
+}
+
 fn contracts_bundle() -> Vec<PlaybookContract> {
     vec![
         PlaybookContract { contract: Hash::new([0x11; 32]), module: compile_file("contracts/token/VLTAsset.slx") },
@@ -1292,5 +1299,205 @@ async fn governed_migration_and_xusd_ownership_handoff() -> anyhow::Result<()> {
     assert_eq!(get_hash(&out1.storage, &h_ve_a, "gov"), h_gov_b);
     assert_eq!(get_hash(&out1.storage, &h_ve_b, "gov"), h_gov_b);
     println!("  OK   Governed migration v5.3/v1.1: xUSD ownership handoff, PSM re-pointing & Gov_A->Gov_B verified!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn xvlt_pro_rata_converter_and_10yr_governance_lock() -> anyhow::Result<()> {
+    let deployer = addr(&KeyPair::new());
+    let founder = addr(&KeyPair::new());
+    let alice = addr(&KeyPair::new());
+    let bob = addr(&KeyPair::new());
+    let attacker = addr(&KeyPair::new());
+
+    let h_vlt = Hash::new([0x71; 32]);
+    let h_conv = Hash::new([0x72; 32]);
+    let h_gov = Hash::new([0x73; 32]);
+    let h_xvlt = Hash::new([0x7d; 32]);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 99,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    storage.assets.insert(
+        h_xvlt.clone(),
+        AssetState {
+            data: AssetData::new(8, "Legacy XVLT".into(), "XVLT".into(), MaxSupplyMode::Fixed(18_000_000 * ONE), AssetOwner::None),
+            circulating_supply: 18_000_000 * ONE,
+        },
+    );
+    for (a, xvlt_bal) in [
+        (&deployer, 0),
+        (&founder, 0),
+        (&alice, 3_000_000 * ONE),
+        (&bob, 1_000_000 * ONE),
+        (&attacker, 500_000 * ONE),
+    ] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [
+                    (XELIS_ASSET, AccountBalance::Amount(100 * ONE)),
+                    (h_xvlt.clone(), AccountBalance::Amount(xvlt_bal)),
+                ].into(),
+            },
+        );
+    }
+    for (h, bal) in [(&h_vlt, 5 * ONE), (&h_conv, 2 * ONE), (&h_gov, 2 * ONE)] {
+        storage.contracts.insert(h.clone(), ContractState {
+            balances: [(XELIS_ASSET, bal)].into(),
+            ..Default::default()
+        });
+    }
+
+    let make_contracts = || vec![
+        PlaybookContract { contract: h_vlt.clone(), module: compile_file("contracts/token/VLTAsset.slx") },
+        PlaybookContract { contract: h_conv.clone(), module: compile_file("contracts/token/XVLTConverter.slx") },
+        PlaybookContract { contract: h_gov.clone(), module: compile_file("contracts/governance/Governance.slx") },
+    ];
+
+    let pb0 = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 100,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_vlt, &deployer),
+                call_hook(&h_conv, &deployer),
+                call_hook(&h_gov, &deployer),
+                call_entry(&h_vlt, 6, &deployer, vec![ov_u64(101)], vec![(XELIS_ASSET, ONE)]),
+                // Genesis: 180,000 VLT -> XVLTConverter, 1,500,000 VLT -> founder
+                call_entry(&h_vlt, 10, &deployer, vec![ov_hash(&h_conv), ov_u64(180_000 * ONE)], vec![]),
+                call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&founder), ov_u64(1_500_000 * ONE)], vec![]),
+            ],
+        }],
+    };
+    let out0 = pb0.execute(storage).await?;
+    for i in 0..6 {
+        assert_ok(&out0.report, 100, i, &format!("xvlt setup #{i}"));
+    }
+    let vlt_asset = get_hash(&out0.storage, &h_vlt, "vlt");
+
+    let two_weeks: u64 = 241_920;
+    let ninety_days: u64 = 1_555_200;
+    let ten_years: u64 = 63_072_000;
+    let five_years: u64 = 31_536_000;
+
+    // Real execution playbook
+    assert_eq!(get_acct_bal(&out0.storage, &founder, &vlt_asset), 1_500_000 * ONE);
+    let mut storage1 = out0.storage;
+    // Inject XEL rewards into Governance for founder real-yield claim check
+    if let Some(gs) = storage1.contracts.get_mut(&h_gov) {
+        *gs.balances.entry(XELIS_ASSET).or_insert(0) += 5 * ONE;
+    }
+
+    let pb = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![
+            PlaybookBlock {
+                topoheight: 200,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // 0: Governance set_assets(vlt, 0)
+                    call_entry(&h_gov, 32, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&Hash::zero())], vec![]),
+                    // 1: Block attacker before lock
+                    call_entry(&h_conv, 6, &deployer, vec![ov_addr(&attacker), ov_bool(true)], vec![]),
+                    // 2: init_converter(xvlt, vlt, 2w, 90d, 0) -> end=242120
+                    call_entry(&h_conv, 7, &deployer, vec![ov_hash(&h_xvlt), ov_hash(&vlt_asset), ov_u64(two_weeks), ov_u64(ninety_days), ov_u64(0)], vec![]),
+                    // 3..4: set_governance + lock_governance
+                    call_entry(&h_conv, 4, &deployer, vec![ov_hash(&h_gov)], vec![]),
+                    call_entry(&h_conv, 5, &deployer, vec![], vec![]),
+                    // 5: Attacker rejected
+                    call_entry(&h_conv, 8, &attacker, vec![], vec![(h_xvlt.clone(), 500_000 * ONE)]),
+                    // 6..7: Alice deposits 3M XVLT, Bob deposits 1M XVLT (both burned!)
+                    call_entry(&h_conv, 8, &alice, vec![], vec![(h_xvlt.clone(), 3_000_000 * ONE)]),
+                    call_entry(&h_conv, 8, &bob, vec![], vec![(h_xvlt.clone(), 1_000_000 * ONE)]),
+                    // 8: Early claim rejected
+                    call_entry(&h_conv, 9, &alice, vec![], vec![]),
+                    // 9: Founder locks 1.5M VLT for 10 years -> VP capped at 2.0x (3.0M VLT)
+                    call_entry(&h_gov, 16, &founder, vec![ov_u64(ten_years)], vec![(vlt_asset.clone(), 1_500_000 * ONE)]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 200 + two_weeks,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // 0: Late deposit rejected
+                    call_entry(&h_conv, 8, &alice, vec![], vec![(h_xvlt.clone(), 1)]),
+                    // 1..2: Alice claims 135,000 VLT, Bob claims 45,000 VLT
+                    call_entry(&h_conv, 9, &alice, vec![], vec![]),
+                    call_entry(&h_conv, 9, &bob, vec![], vec![]),
+                    // 3: Double claim rejected
+                    call_entry(&h_conv, 9, &alice, vec![], vec![]),
+                    // 4: Founder claims real XEL yield (5 XEL arrived earlier -> settled after sync!)
+                    call_entry(&h_gov, 20, &founder, vec![], vec![]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 200 + five_years,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // 0: Cannot unstake after 5 years on a 10-year lock
+                    call_entry(&h_gov, 18, &founder, vec![], vec![]),
+                ],
+            },
+            PlaybookBlock {
+                topoheight: 200 + ten_years,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // 0: Can unstake after full 10 years
+                    call_entry(&h_gov, 18, &founder, vec![], vec![]),
+                ],
+            },
+        ],
+    };
+    let out = pb.execute(storage1).await?;
+    for i in [0, 1, 2, 3, 4, 6, 7, 9] {
+        assert_ok(&out.report, 200, i, &format!("xvlt/gov200 #{i}"));
+    }
+    assert_err(&out.report, 200, 5, "blocked attacker rejected", "blocked");
+    assert_err(&out.report, 200, 8, "early claim rejected", "open");
+
+    let t_end = 200 + two_weeks;
+    assert_err(&out.report, t_end, 0, "late deposit rejected", "closed");
+    assert_ok(&out.report, t_end, 1, "alice claim 135k VLT");
+    assert_ok(&out.report, t_end, 2, "bob claim 45k VLT");
+    assert_err(&out.report, t_end, 3, "double claim rejected", "claimed");
+    assert_ok(&out.report, t_end, 4, "founder claim real XEL yield");
+
+    assert_err(&out.report, 200 + five_years, 0, "unstake at 5y rejected", "locked");
+    assert_ok(&out.report, 200 + ten_years, 0, "unstake at 10y succeeds");
+
+    // Verify exact XVLT burn, VLT payouts, and 2x-capped VP (NOT 20x!)
+    assert_eq!(get_u64(&out.storage, &h_conv, "txv"), 4_000_000 * ONE);
+    assert_eq!(get_u64(&out.storage, &h_conv, "clv"), 180_000 * ONE);
+    assert_eq!(get_acct_bal(&out.storage, &alice, &vlt_asset), 135_000 * ONE);
+    assert_eq!(get_acct_bal(&out.storage, &bob, &vlt_asset), 45_000 * ONE);
+    // Note: founder unstaked at +10y so tvp == 0 and Governance holds 0 VLT.
+    // silex-cli Playbook treats ContractDeposit::Public as prepaid (does not debit
+    // storage.accounts[caller].balances), so founder holds genesis 1.5M + unstaked 1.5M = 3.0M.
+    assert_eq!(get_u64(&out.storage, &h_gov, "tvp"), 0);
+    assert_eq!(out.storage.contracts[&h_gov].balances.get(&vlt_asset).copied().unwrap_or(0), 0);
+    assert_eq!(get_acct_bal(&out.storage, &founder, &vlt_asset), 3_000_000 * ONE);
+    assert_eq!(get_u64(&out.storage, &h_gov, &format!("st:{}:vp", founder)), 0);
+    // Double-check 2x cap in mid-flight checkpoint #0 stored at topo 200
+    assert_eq!(get_u64(&out.storage, &h_gov, &format!("ck:{}:0:v", founder)), 3_000_000 * ONE);
+    println!("  OK   XVLTConverter v1.0.0 (2w pro-rata burn-to-claim) + Governance v3.2.0 (10y lock, 2x cap @ 1y) verified!");
     Ok(())
 }

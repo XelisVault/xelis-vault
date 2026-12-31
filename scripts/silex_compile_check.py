@@ -38,6 +38,7 @@ CONTRACTS = [
     ("contracts/chat/VaultChat.slx", "abi/VaultChat.abi.json"),
     ("contracts/governance/Governance.slx", "abi/Governance.abi.json"),
     ("contracts/token/VLTAsset.slx", "abi/VLTAsset.abi.json"),
+    ("contracts/token/XVLTConverter.slx", "abi/XVLTConverter.abi.json"),
     ("contracts/revenue/FeeRouter.slx", "abi/FeeRouter.abi.json"),
 ]
 

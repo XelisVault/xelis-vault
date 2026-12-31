@@ -1,0 +1,83 @@
+{
+  "data": [
+    {
+      "entry_id": 4,
+      "name": "set_governance",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "gov",
+          "type": "Hash"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 5,
+      "name": "lock_governance",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 6,
+      "name": "set_blocked",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "who",
+          "type": "Address"
+        },
+        {
+          "name": "blocked",
+          "type": "bool"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 7,
+      "name": "init_converter",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "xvlt_asset",
+          "type": "Hash"
+        },
+        {
+          "name": "vlt_asset",
+          "type": "Hash"
+        },
+        {
+          "name": "duration_topos",
+          "type": "u64"
+        },
+        {
+          "name": "claim_window_topos",
+          "type": "u64"
+        },
+        {
+          "name": "min_denom_xvlt",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
+    },
+    {
+      "entry_id": 8,
+      "name": "deposit",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    },
+    {
+      "entry_id": 9,
+      "name": "claim",
+      "outputs": "u64",
+      "params": [],
+      "type": "entry"
+    }
+  ],
+  "internal_types": [],
+  "version": "1.1.1"
+}

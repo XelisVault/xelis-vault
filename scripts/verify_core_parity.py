@@ -29,10 +29,12 @@ from xvault.protocol import (  # noqa: E402
     PSM_ENTRY_IDS,
     VAULT_ENTRY_IDS,
     VLT_ASSET_ENTRY_IDS,
+    XVLT_CONVERTER_ENTRY_IDS,
 )
 
 CONTRACTS = [
     ("contracts/token/VLTAsset.slx", "abi/VLTAsset.abi.json", VLT_ASSET_ENTRY_IDS),
+    ("contracts/token/XVLTConverter.slx", "abi/XVLTConverter.abi.json", XVLT_CONVERTER_ENTRY_IDS),
     ("contracts/oracle/StakedOracle.slx", "abi/StakedOracle.abi.json", ORACLE_ENTRY_IDS),
     ("contracts/vault/VaultEngine.slx", "abi/VaultEngine.abi.json", VAULT_ENTRY_IDS),
     ("contracts/psm/PegStabilityModule.slx", "abi/PegStabilityModule.abi.json", PSM_ENTRY_IDS),
@@ -45,6 +47,9 @@ CONTRACTS = [
 GOV_ACTION_SIGNATURES = {
     ("contracts/token/VLTAsset.slx", "gov_revoke_vesting"): ["Hash", "u64"],
     ("contracts/token/VLTAsset.slx", "gov_set_governance"): ["Hash"],
+    ("contracts/token/XVLTConverter.slx", "gov_set_paused"): ["bool"],
+    ("contracts/token/XVLTConverter.slx", "gov_sweep_unclaimed"): ["Hash"],
+    ("contracts/token/XVLTConverter.slx", "gov_set_governance"): ["Hash"],
     ("contracts/oracle/StakedOracle.slx", "gov_set_params"): ["u64", "u64", "u64", "u64", "u64", "u64"],
     ("contracts/oracle/StakedOracle.slx", "gov_set_cycle_and_reward"): ["u64", "u64", "bool"],
     ("contracts/oracle/StakedOracle.slx", "gov_add_feed"): ["string", "u64", "u64", "u64"],

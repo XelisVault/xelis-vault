@@ -41,13 +41,14 @@
 //    36  get_guardian_info           37  get_stats                   38  get_version
 // ============================================================================
 
-const VERSION: string = "Governance v3.1.0"
+const VERSION: string = "Governance v3.2.0"
 const SCHEDULED_EXEC_MAX_GAS: u64 = 1500000
 
 const MAX_GUARDIANS: u64 = 7
 const MIN_GUARDIANS: u64 = 3
 const MIN_LOCK_TOPOS: u64 = 120960
-const MAX_LOCK_TOPOS: u64 = 6307200
+const BOOST_CAP_TOPOS: u64 = 6307200
+const MAX_LOCK_TOPOS: u64 = 630720000
 const VOTING_PERIOD_TOPOS: u64 = 120960
 const MIN_DELAY_TOPOS: u64 = 17280
 const MAX_DELAY_TOPOS: u64 = 120960
@@ -322,7 +323,8 @@ entry stake(lock_topos: u64) -> u64 {
 
     settle_user_rewards(caller)
 
-    let boost_bps: u128 = BPS_SCALE + ((lock_topos as u128) * BPS_SCALE / (MAX_LOCK_TOPOS as u128))
+    let eff_lock: u64 = lock_topos > BOOST_CAP_TOPOS ? BOOST_CAP_TOPOS : lock_topos
+    let boost_bps: u128 = BPS_SCALE + ((eff_lock as u128) * BPS_SCALE / (BOOST_CAP_TOPOS as u128))
     let add_vp: u64 = ((dep as u128) * boost_bps / BPS_SCALE) as u64
     let new_amt: u64 = checked_add(s.load(stake_key(caller, "am")).unwrap_or(0), dep)
     let new_vp: u64 = checked_add(s.load(stake_key(caller, "vp")).unwrap_or(0), add_vp)
@@ -358,7 +360,8 @@ entry extend_lock(lock_topos: u64) -> u64 {
     settle_user_rewards(caller)
 
     let old_vp: u64 = s.load(stake_key(caller, "vp")).unwrap_or(0)
-    let boost_bps: u128 = BPS_SCALE + ((lock_topos as u128) * BPS_SCALE / (MAX_LOCK_TOPOS as u128))
+    let eff_lock: u64 = lock_topos > BOOST_CAP_TOPOS ? BOOST_CAP_TOPOS : lock_topos
+    let boost_bps: u128 = BPS_SCALE + ((eff_lock as u128) * BPS_SCALE / (BOOST_CAP_TOPOS as u128))
     let new_vp: u64 = ((amt as u128) * boost_bps / BPS_SCALE) as u64
     let tvp: u64 = s.load(TOTAL_VP_KEY).unwrap_or(0)
     require(tvp >= old_vp, "accerr")

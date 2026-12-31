@@ -12,7 +12,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 CONTRACT_PATH = os.path.join(ROOT, "contracts", "governance", "Governance.slx")
 ABI_PATH = os.path.join(ROOT, "abi", "Governance.abi.json")
 
-MAX_LOCK_TOPOS = 6_307_200
+BOOST_CAP_TOPOS = 6_307_200
+MAX_LOCK_TOPOS = 630_720_000
 MIN_LOCK_TOPOS = 120_960
 VOTING_PERIOD_TOPOS = 120_960
 MIN_DELAY_TOPOS = 17_280
@@ -65,7 +66,8 @@ class GovernanceV3Sim:
             ent = st["vp"] * self.acc_x // REWARD_SCALE
             if ent > st["rx"]:
                 st["px"] += ent - st["rx"]
-        boost = BPS_SCALE + lock_topos * BPS_SCALE // MAX_LOCK_TOPOS
+        eff_lock = min(lock_topos, BOOST_CAP_TOPOS)
+        boost = BPS_SCALE + eff_lock * BPS_SCALE // BOOST_CAP_TOPOS
         add_vp = amt * boost // BPS_SCALE
         st["am"] += amt
         st["vp"] += add_vp
@@ -108,7 +110,7 @@ class GovernanceV3Sim:
 
 def test_checkpointed_mid_vote_stake_expired_boost_and_rewards():
     sim = GovernanceV3Sim("g1")
-    sim.stake("alice", 1000, MAX_LOCK_TOPOS)  # 2x = 2000 VP
+    sim.stake("alice", 1000, BOOST_CAP_TOPOS)  # 2x = 2000 VP
     sim.stake("bob", 1000, MIN_LOCK_TOPOS)
     sim.add_xel_rewards(3000)
 
@@ -129,15 +131,25 @@ def test_checkpointed_mid_vote_stake_expired_boost_and_rewards():
         sim.propose("alice", "self")
 
     # Expired lock drops voting boost back to 1x
-    sim.topo += MAX_LOCK_TOPOS + 100
+    sim.topo += BOOST_CAP_TOPOS + 100
     pid2 = sim.propose("alice", "vault")
     assert sim.vote("alice", pid2, True) == 1500  # capped at raw amount!
+
+
+def test_10yr_lock_caps_boost_at_2x():
+    sim = GovernanceV3Sim("g1")
+    ten_years = 63_072_000  # 10 * BOOST_CAP_TOPOS
+    sim.stake("founder", 1_500_000, ten_years)
+    assert sim.stakes["founder"]["vp"] == 3_000_000  # capped strictly at 2.0x, NOT 11x/20x
+    assert sim.stakes["founder"]["ul"] == sim.topo + ten_years
 
 
 def test_contract_v3_security_markers_and_abi():
     raw = open(CONTRACT_PATH, encoding="utf-8").read()
     code = "\n".join(line.split("//")[0] for line in raw.splitlines())
-    assert 'VERSION: string = "Governance v3.1.0"' in code
+    assert 'VERSION: string = "Governance v3.2.0"' in code
+    assert "BOOST_CAP_TOPOS: u64 = 6307200" in code
+    assert "MAX_LOCK_TOPOS: u64 = 630720000" in code
     assert "fire_rpc_event(" in code
     assert "is_contract_callable(target, chunk)" in code
     assert "target != get_contract_hash()" in code

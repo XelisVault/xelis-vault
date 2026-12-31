@@ -1,6 +1,6 @@
-# Governance v3
+# Governance v3.2
 
-> `contracts/governance/Governance.slx` · v3.0.0 · Internally audited, machine-checked in CI, no external audit yet.
+> `contracts/governance/Governance.slx` · v3.2.0 · Internally audited, machine-checked in CI, no external audit yet.
 
 Consolidated `veVLT` Staking (with real-yield XEL + xUSD fee distribution) +
 Checkpointed Voting + Typed Cross-Contract Timelock + Quorum-Gated Guardian
@@ -10,6 +10,7 @@ Multisig for XELIS `ContractVersion::V1` (mainnet `v1.25.0` and testnet
 ## Key Fixes & Security Properties Over v2.0.0
 
 - **Non-zero `entry` return rollback rule (`R12`)**: all `entry` functions return `0` and emit `fire_rpc_event`.
+- **Custom long-term locks (`v3.2.0`)**: users and founders can lock `VLT` from `MIN_LOCK_TOPOS` (`120_960`, ~7 days) up to `MAX_LOCK_TOPOS` (`630_720_000`, ~100 years, e.g., 10 years = `63_072_000`). Voting/reward boost (`1x..2x`) is strictly capped at `BOOST_CAP_TOPOS` (`6_307_200`, ~1 year) so ultra-long locks signal commitment without inflating voting power or real-yield share beyond `2x`.
 - **Typed cross-contract execution**: proposals carry `action_type` (`ACT_EMPTY` through `ACT_STR_THREE_U64`) plus typed arguments (`u64`/`Hash`/`Address`/`bool`/`string`) and precheck `is_contract_callable(target, chunk_id)` before invoking `pub fn gov_*` (v2 called with empty `[]` args and could govern nothing).
 - **Checkpointed voting power**: binary-searched `(topo, vp)` checkpoints allow voters to stake additional VLT mid-vote without losing their snapshot voting right; expired locks automatically drop boost back to 1x (`min(snap, am)`).
 - **Anti-spam & anti-self-call**: `1%` proposal threshold when `total_vp >= 100`, strict rejection of `target == get_contract_hash()`.
@@ -18,7 +19,7 @@ Multisig for XELIS `ContractVersion::V1` (mainnet `v1.25.0` and testnet
 - **Real-yield staking rewards**: `FeeRouter` XEL and xUSD inflows distribute O(1) across staked voting power via `(acc_xel_per_vp, acc_xusd_per_vp)` (`sync_rewards`, `claim_rewards`, `extend_lock`).
 - **Bounded timelock & no rug switch**: delays strictly in `[MIN_DELAY_TOPOS, MAX_DELAY_TOPOS]` (`[17280, 120960]`); zero `execute_emergency_withdraw`.
 
-## Chunk Table (`0..35`, CI-checked)
+## Chunk Table (`0..38`, CI-checked)
 
 | ID | Name | Kind |
 |---:|---|---|

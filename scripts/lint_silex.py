@@ -304,6 +304,11 @@ PUBLIC_BY_DESIGN: Dict[Tuple[str, str], str] = {
         "strictly proposer-only before execution (guardian cancellations require "
         "multisig quorum via GOP_CANCEL_PROP)"
     ),
+    ("XVLTConverter", "claim"): (
+        "caller-scoped pro-rata VLT pull claim after deposit window closes "
+        "(always allowed even while paused): marks cl:<caller> = true before "
+        "transferring only the caller's own proportional VLT share"
+    ),
     ("VaultLaunch", "sell"): (
         "exit path, public by design and NEVER blockable (not by pause, not "
         "by Untrusted status, not by a voting window): the payout goes ONLY "

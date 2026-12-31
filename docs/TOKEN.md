@@ -32,3 +32,13 @@ and testnet `v1.26.0`).
 | 14 | `gov_revoke_vesting(treasury_contract, vid)` | pub fn (gov-locked) |
 | 15–19 | `get_vlt_asset`, `get_vesting`, `get_claimable`, `get_stats`, `get_version` | read-only views |
 | 20 | `gov_set_governance(new_gov)` | pub fn (gov-locked, `ACT_HASH`) |
+
+## XVLTConverter v1.0.0 (`contracts/token/XVLTConverter.slx`)
+
+Time-bounded, pro-rata `XVLT -> VLT` burn-to-claim converter funded from `VLTAsset` genesis (Option A: `180,000 VLT` = `1.8%` of fixed supply, 2-week deposit window = `241,920` topos, 90-day claim window = `1,555,200` topos):
+
+- Deposited `XVLT` is burned permanently via `burn(dep, xvlt_asset)`.
+- Payout after `end_topo`: `user_xvlt * pool_vlt / max(total_xvlt_burned, min_denom_xvlt)` (capped by contract `VLT` balance).
+- `claim()` is ungated by `PAUSED_KEY`; `set_blocked(addr, bool)` excludes known exploit wallets prior to `lock_governance()`.
+- Unclaimed `VLT` can only be swept to a contract or burned via `gov_sweep_unclaimed` strictly after `claim_deadline`.
+

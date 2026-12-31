@@ -1,0 +1,411 @@
+// ============================================================================
+// XVLTConverter v1.0.0 — XelisVault Protocol
+// ============================================================================
+// Time-bounded, pro-rata XVLT -> VLT burn-to-claim converter for XELIS
+// (ContractVersion::V1).
+//
+// Users deposit legacy XVLT during the deposit window (e.g. 2 weeks = 241,920
+// topos at 5s/block). Deposited XVLT is burned permanently on deposit. Once the
+// deposit window closes, depositors pull their proportional share of the fixed
+// VLT pool:
+//
+//   denom  = max(total_xvlt_burned, min_denom_xvlt)
+//   payout = min(balance, user_xvlt * pool_vlt / denom)
+//
+// Setting `min_denom_xvlt = 0` distributes 100% of `pool_vlt` strictly pro-rata
+// among depositors. Setting `min_denom_xvlt = 18_000_000 * 1e8` enforces a hard
+// maximum ratio (100 XVLT = 1 VLT for a 180,000 VLT pool) so any unconverted
+// share remains unclaimed and sweeps to DAO treasury (or burns) after deadline.
+//
+// SECURITY INVARIANTS:
+//   * ZERO admin withdraw/rug switch for VLT or XVLT. Unclaimed VLT can only
+//     leave via `gov_sweep_unclaimed` strictly AFTER `claim_deadline` via
+//     Governance (`get_contract_caller() == GOV_KEY` once locked).
+//   * Permanent burn of deposited XVLT (`burn(dep, xvlt_asset)`).
+//   * Write-once `init_converter`: pool size (`plv`) and schedule (`st`/`en`/`cd`)
+//     are immutable once initialized.
+//   * Ungated `claim()`: works even if deposits are paused.
+//   * Pre-lock `set_blocked(addr, bool)` allows excluding known exploit wallets.
+//   * Every `entry` strictly returns 0 (XELIS XVM rollback rule).
+//
+// ----------------------------------------------------------------------------
+// CHUNK TABLE (entry-point IDs, 0-based, declaration order — CI-checked)
+// ----------------------------------------------------------------------------
+//    0   constructor               1   only_bootstrap            2   only_gov
+//    3   checked_add               4   set_governance            5   lock_governance
+//    6   set_blocked               7   init_converter            8   deposit
+//    9   claim                     10  gov_set_paused            11  gov_sweep_unclaimed
+//    12  gov_set_governance        13  preview_claim             14  get_stats
+//    15  get_config                16  is_blocked                17  get_version
+// ============================================================================
+
+const VERSION: string = "XVLTConverter v1.0.0"
+
+const MIN_WINDOW_TOPOS: u64 = 100
+const MAX_WINDOW_TOPOS: u64 = 1555200
+const MIN_CLAIM_WINDOW_TOPOS: u64 = 100
+const MAX_CLAIM_WINDOW_TOPOS: u64 = 6307200
+
+const ADMIN_KEY: string = "adm"
+const GOV_KEY: string = "gov"
+const GOV_LOCKED_KEY: string = "glk"
+const INITIALIZED_KEY: string = "ini"
+const PAUSED_KEY: string = "pz"
+const XVLT_ASSET_KEY: string = "xva"
+const VLT_ASSET_KEY: string = "vlt"
+const POOL_VLT_KEY: string = "plv"
+const TOTAL_XVLT_KEY: string = "txv"
+const CLAIMED_VLT_KEY: string = "clv"
+const DEPOSITOR_COUNT_KEY: string = "dc"
+const START_TOPO_KEY: string = "st"
+const END_TOPO_KEY: string = "en"
+const CLAIM_DEADLINE_KEY: string = "cd"
+const MIN_DENOM_KEY: string = "mdn"
+
+const DEP_PREFIX: string = "dp:"
+const CLAIMED_PREFIX: string = "cl:"
+const BLOCKED_PREFIX: string = "bl:"
+
+// Events
+const EV_INIT: u64 = 1
+const EV_DEPOSITED: u64 = 2
+const EV_CLAIMED: u64 = 3
+const EV_SWEPT: u64 = 4
+const EV_BLOCKED: u64 = 5
+const EV_PAUSED: u64 = 6
+const EV_GOV_SET: u64 = 7
+const EV_GOV_LOCKED: u64 = 8
+
+// 0. Constructor
+hook constructor() -> u64 {
+    let s: Storage = Storage::new()
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let deployer: Address = caller_opt.expect("guarded")
+    s.store(ADMIN_KEY, deployer)
+    s.store(GOV_LOCKED_KEY, false)
+    s.store(INITIALIZED_KEY, false)
+    s.store(PAUSED_KEY, false)
+    s.store(POOL_VLT_KEY, 0u64)
+    s.store(TOTAL_XVLT_KEY, 0u64)
+    s.store(CLAIMED_VLT_KEY, 0u64)
+    s.store(DEPOSITOR_COUNT_KEY, 0u64)
+    s.store(START_TOPO_KEY, 0u64)
+    s.store(END_TOPO_KEY, 0u64)
+    s.store(CLAIM_DEADLINE_KEY, 0u64)
+    s.store(MIN_DENOM_KEY, 0u64)
+    return 0
+}
+
+// 1. Bootstrap-only guard (permanently disabled after lock_governance)
+fn only_bootstrap() {
+    let s: Storage = Storage::new()
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    require(locked == false, "locked")
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 2. Governance guard (strictly get_contract_caller() == GOV_KEY once locked)
+fn only_gov() {
+    let s: Storage = Storage::new()
+    let gov_opt: optional<Hash> = s.load(GOV_KEY)
+    let locked: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if locked {
+        require(gov_opt.is_some(), "nogov")
+        let cc_opt: optional<Hash> = get_contract_caller()
+        require(cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded"), "notgov")
+        return
+    }
+    if gov_opt.is_some() {
+        let cc_opt: optional<Hash> = get_contract_caller()
+        if cc_opt.is_some() && cc_opt.expect("guarded") == gov_opt.expect("guarded") {
+            return
+        }
+    }
+    let admin_opt: optional<Address> = s.load(ADMIN_KEY)
+    require(admin_opt.is_some(), "noadmin")
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    require(caller_opt.expect("guarded") == admin_opt.expect("guarded"), "notauth")
+}
+
+// 3. Overflow-checked u64 addition
+fn checked_add(a: u64, b: u64) -> u64 {
+    let sum: u128 = (a as u128) + (b as u128)
+    require(sum <= 18446744073709551615u128, "ovf")
+    return sum as u64
+}
+
+// 4. Bootstrap: set Governance contract hash
+entry set_governance(gov: Hash) -> u64 {
+    only_bootstrap()
+    require(gov != Hash::zero(), "badgov")
+    require(gov != get_contract_hash(), "selfgov")
+    require(Contract::new(gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, gov)
+    fire_rpc_event(EV_GOV_SET, [gov.to_hex()])
+    return 0
+}
+
+// 5. Bootstrap: permanently lock governance (disables admin override forever)
+entry lock_governance() -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(GOV_KEY).is_some(), "nogov")
+    s.store(GOV_LOCKED_KEY, true)
+    let inited: bool = s.load(INITIALIZED_KEY).unwrap_or(false)
+    if inited {
+        s.delete(ADMIN_KEY)
+    }
+    fire_rpc_event(EV_GOV_LOCKED, ["locked"])
+    emit_event(EV_GOV_LOCKED, [1u64])
+    return 0
+}
+
+// 6. Bootstrap: block or unblock an exploit/compromised address before lock
+entry set_blocked(who: Address, blocked: bool) -> u64 {
+    only_bootstrap()
+    Storage::new().store(BLOCKED_PREFIX + who.to_string(), blocked)
+    fire_rpc_event(EV_BLOCKED, [who.to_string(), blocked ? "true" : "false"])
+    return 0
+}
+
+// 7. Bootstrap: write-once converter initialization (must already hold VLT pool)
+entry init_converter(
+    xvlt_asset: Hash,
+    vlt_asset: Hash,
+    duration_topos: u64,
+    claim_window_topos: u64,
+    min_denom_xvlt: u64
+) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    let already: bool = s.load(INITIALIZED_KEY).unwrap_or(false)
+    require(already == false, "inited")
+    let xel: Hash = get_xelis_asset()
+    require(xvlt_asset != Hash::zero() && vlt_asset != Hash::zero(), "badasset")
+    require(xvlt_asset != vlt_asset, "badasset")
+    require(xvlt_asset != xel && vlt_asset != xel, "badasset")
+    require(duration_topos >= MIN_WINDOW_TOPOS && duration_topos <= MAX_WINDOW_TOPOS, "baddur")
+    require(claim_window_topos >= MIN_CLAIM_WINDOW_TOPOS && claim_window_topos <= MAX_CLAIM_WINDOW_TOPOS, "badcd")
+
+    let pool: u64 = get_balance_for_asset(vlt_asset).unwrap_or(0)
+    require(pool > 0, "nopool")
+
+    let now: u64 = get_current_topoheight()
+    let end_topo: u64 = checked_add(now, duration_topos)
+    let claim_dl: u64 = checked_add(end_topo, claim_window_topos)
+
+    s.store(XVLT_ASSET_KEY, xvlt_asset)
+    s.store(VLT_ASSET_KEY, vlt_asset)
+    s.store(POOL_VLT_KEY, pool)
+    s.store(MIN_DENOM_KEY, min_denom_xvlt)
+    s.store(START_TOPO_KEY, now)
+    s.store(END_TOPO_KEY, end_topo)
+    s.store(CLAIM_DEADLINE_KEY, claim_dl)
+    s.store(INITIALIZED_KEY, true)
+    let glk: bool = s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    if glk {
+        s.delete(ADMIN_KEY)
+    }
+
+    fire_rpc_event(EV_INIT, [xvlt_asset.to_hex(), vlt_asset.to_hex(), pool.to_string(10u32), end_topo.to_string(10u32)])
+    emit_event(EV_INIT, [pool, end_topo])
+    return 0
+}
+
+// 8. Deposit and permanently burn XVLT during the conversion window
+entry deposit() -> u64 {
+    let s: Storage = Storage::new()
+    let inited: bool = s.load(INITIALIZED_KEY).unwrap_or(false)
+    require(inited, "noinit")
+    let paused: bool = s.load(PAUSED_KEY).unwrap_or(false)
+    require(paused == false, "paused")
+    let end_topo: u64 = s.load(END_TOPO_KEY).unwrap_or(0)
+    require(get_current_topoheight() < end_topo, "closed")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+    let blocked: bool = s.load(BLOCKED_PREFIX + caller.to_string()).unwrap_or(false)
+    require(blocked == false, "blocked")
+
+    let xvlt_opt: optional<Hash> = s.load(XVLT_ASSET_KEY)
+    require(xvlt_opt.is_some(), "noinit")
+    let xvlt_asset: Hash = xvlt_opt.expect("guarded")
+    let dep: u64 = get_deposit_for_asset(xvlt_asset).unwrap_or(0)
+    require(dep > 0, "nodep")
+
+    let ok_burn: bool = burn(dep, xvlt_asset)
+    require(ok_burn, "burnfail")
+
+    let dp_key: string = DEP_PREFIX + caller.to_string()
+    let prev: u64 = s.load(dp_key).unwrap_or(0)
+    if prev == 0 {
+        s.store(DEPOSITOR_COUNT_KEY, checked_add(s.load(DEPOSITOR_COUNT_KEY).unwrap_or(0), 1))
+    }
+    let next_user: u64 = checked_add(prev, dep)
+    let next_total: u64 = checked_add(s.load(TOTAL_XVLT_KEY).unwrap_or(0), dep)
+    s.store(dp_key, next_user)
+    s.store(TOTAL_XVLT_KEY, next_total)
+
+    fire_rpc_event(EV_DEPOSITED, [caller.to_string(), dep.to_string(10u32), next_total.to_string(10u32)])
+    emit_event(EV_DEPOSITED, [dep, next_total])
+    return 0
+}
+
+// 9. Claim pro-rata VLT share after deposit window closes (ungated by pause)
+entry claim() -> u64 {
+    let s: Storage = Storage::new()
+    let inited: bool = s.load(INITIALIZED_KEY).unwrap_or(false)
+    require(inited, "noinit")
+    let end_topo: u64 = s.load(END_TOPO_KEY).unwrap_or(0)
+    require(get_current_topoheight() >= end_topo, "open")
+
+    let caller_opt: optional<Address> = get_caller()
+    require(caller_opt.is_some(), "walletonly")
+    let caller: Address = caller_opt.expect("guarded")
+
+    let ckey: string = CLAIMED_PREFIX + caller.to_string()
+    let already: bool = s.load(ckey).unwrap_or(false)
+    require(already == false, "claimed")
+
+    let user_dep: u64 = s.load(DEP_PREFIX + caller.to_string()).unwrap_or(0)
+    require(user_dep > 0, "nodep")
+    let total_xvlt: u64 = s.load(TOTAL_XVLT_KEY).unwrap_or(0)
+    require(total_xvlt > 0, "nototal")
+
+    let pool_vlt: u64 = s.load(POOL_VLT_KEY).unwrap_or(0)
+    let min_denom: u64 = s.load(MIN_DENOM_KEY).unwrap_or(0)
+    let denom: u64 = total_xvlt > min_denom ? total_xvlt : min_denom
+    let payout_raw: u64 = ((user_dep as u128) * (pool_vlt as u128) / (denom as u128)) as u64
+
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "noinit")
+    let vlt_asset: Hash = vlt_opt.expect("guarded")
+    let bal: u64 = get_balance_for_asset(vlt_asset).unwrap_or(0)
+    let payout: u64 = payout_raw < bal ? payout_raw : bal
+    require(payout > 0, "dust")
+
+    s.store(ckey, true)
+    s.store(CLAIMED_VLT_KEY, checked_add(s.load(CLAIMED_VLT_KEY).unwrap_or(0), payout))
+
+    let ok_tx: bool = transfer(caller, payout, vlt_asset)
+    require(ok_tx, "txfail")
+
+    fire_rpc_event(EV_CLAIMED, [caller.to_string(), payout.to_string(10u32)])
+    emit_event(EV_CLAIMED, [payout])
+    return 0
+}
+
+// 10. Governance: pause/unpause new deposits (claims remain ungated) (ACT_BOOL)
+pub fn gov_set_paused(paused: bool) -> u64 {
+    only_gov()
+    Storage::new().store(PAUSED_KEY, paused)
+    fire_rpc_event(EV_PAUSED, [paused ? "true" : "false"])
+    emit_event(EV_PAUSED, [paused ? 1u64 : 0u64])
+    return 0
+}
+
+// 11. Governance: sweep remaining unclaimed VLT after claim deadline (ACT_HASH)
+//     Pass Hash::zero() to burn remaining VLT, or a contract hash (e.g. FeeRouter).
+pub fn gov_sweep_unclaimed(dest_contract: Hash) -> u64 {
+    only_gov()
+    let s: Storage = Storage::new()
+    let inited: bool = s.load(INITIALIZED_KEY).unwrap_or(false)
+    require(inited, "noinit")
+    let claim_dl: u64 = s.load(CLAIM_DEADLINE_KEY).unwrap_or(0)
+    require(get_current_topoheight() >= claim_dl, "claimopen")
+
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    require(vlt_opt.is_some(), "noinit")
+    let vlt_asset: Hash = vlt_opt.expect("guarded")
+    let rem: u64 = get_balance_for_asset(vlt_asset).unwrap_or(0)
+    require(rem > 0, "empty")
+
+    if dest_contract == Hash::zero() {
+        let ok_burn: bool = burn(rem, vlt_asset)
+        require(ok_burn, "burnfail")
+    } else {
+        require(dest_contract != get_contract_hash(), "nodest")
+        require(Contract::new(dest_contract).is_some(), "nodest")
+        let ok_tx: bool = transfer_contract(dest_contract, rem, vlt_asset)
+        require(ok_tx, "txfail")
+    }
+
+    fire_rpc_event(EV_SWEPT, [dest_contract.to_hex(), rem.to_string(10u32)])
+    emit_event(EV_SWEPT, [rem])
+    return 0
+}
+
+// 12. Governance: migrate to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
+}
+
+// 13. View: preview user's XVLT deposit, estimated VLT payout, and claim status
+pub fn preview_claim(who: Address) -> (u64, u64, bool) {
+    let s: Storage = Storage::new()
+    let user_dep: u64 = s.load(DEP_PREFIX + who.to_string()).unwrap_or(0)
+    let claimed: bool = s.load(CLAIMED_PREFIX + who.to_string()).unwrap_or(false)
+    let total_xvlt: u64 = s.load(TOTAL_XVLT_KEY).unwrap_or(0)
+    if user_dep == 0 || total_xvlt == 0 {
+        return (user_dep, 0, claimed)
+    }
+    let pool_vlt: u64 = s.load(POOL_VLT_KEY).unwrap_or(0)
+    let min_denom: u64 = s.load(MIN_DENOM_KEY).unwrap_or(0)
+    let denom: u64 = total_xvlt > min_denom ? total_xvlt : min_denom
+    let est: u64 = ((user_dep as u128) * (pool_vlt as u128) / (denom as u128)) as u64
+    return (user_dep, est, claimed)
+}
+
+// 14. View: aggregate converter stats
+pub fn get_stats() -> (u64, u64, u64, u64, u64, u64, u64, bool, bool) {
+    let s: Storage = Storage::new()
+    return (
+        s.load(POOL_VLT_KEY).unwrap_or(0),
+        s.load(TOTAL_XVLT_KEY).unwrap_or(0),
+        s.load(CLAIMED_VLT_KEY).unwrap_or(0),
+        s.load(DEPOSITOR_COUNT_KEY).unwrap_or(0),
+        s.load(START_TOPO_KEY).unwrap_or(0),
+        s.load(END_TOPO_KEY).unwrap_or(0),
+        s.load(CLAIM_DEADLINE_KEY).unwrap_or(0),
+        s.load(PAUSED_KEY).unwrap_or(false),
+        s.load(GOV_LOCKED_KEY).unwrap_or(false)
+    )
+}
+
+// 15. View: converter configuration
+pub fn get_config() -> (string, string, u64, bool) {
+    let s: Storage = Storage::new()
+    let xvlt_opt: optional<Hash> = s.load(XVLT_ASSET_KEY)
+    let vlt_opt: optional<Hash> = s.load(VLT_ASSET_KEY)
+    let xvlt_hex: string = xvlt_opt.is_some() ? xvlt_opt.expect("guarded").to_hex() : ""
+    let vlt_hex: string = vlt_opt.is_some() ? vlt_opt.expect("guarded").to_hex() : ""
+    return (
+        xvlt_hex,
+        vlt_hex,
+        s.load(MIN_DENOM_KEY).unwrap_or(0),
+        s.load(INITIALIZED_KEY).unwrap_or(false)
+    )
+}
+
+// 16. View: check whether an address is blocked
+pub fn is_blocked(who: Address) -> bool {
+    return Storage::new().load(BLOCKED_PREFIX + who.to_string()).unwrap_or(false)
+}
+
+// 17. Version
+pub fn get_version() -> string {
+    return VERSION
+}

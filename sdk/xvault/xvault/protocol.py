@@ -303,6 +303,16 @@ VLT_ASSET_ENTRY_IDS = {
     "claim_vested": 13,
 }
 
+XVLT_CONVERTER_CONTRACT = "XVLTConverter"
+XVLT_CONVERTER_ENTRY_IDS = {
+    "set_governance": 4,
+    "lock_governance": 5,
+    "set_blocked": 6,
+    "init_converter": 7,
+    "deposit": 8,
+    "claim": 9,
+}
+
 ORACLE_CONTRACT = "StakedOracle"
 ORACLE_ENTRY_IDS = {
     "register_provider": 15,
