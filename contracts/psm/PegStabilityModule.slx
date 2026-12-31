@@ -31,10 +31,11 @@
 //    12  lock_governance             13  swap_reserve_for_xusd       14  swap_xusd_for_reserve
 //    15  flush_fees                  16  gov_configure_asset         17  gov_set_fees
 //    18  gov_set_paused              19  gov_set_fee_router          20  get_asset_info
-//    21  get_stats                   22  get_version
+//    21  get_stats                   22  get_version                 23  gov_set_vault_engine
+//    24  gov_set_governance
 // ============================================================================
 
-const VERSION: string = "PegStabilityModule v1.0.0"
+const VERSION: string = "PegStabilityModule v1.1.0"
 
 // VaultEngine v5.2.0 cross-call chunk IDs (verified by scripts/verify_core_parity.py)
 const CHUNK_VAULT_PSM_MINT: u16 = 70u16
@@ -422,4 +423,26 @@ pub fn get_stats() -> (u64, u64, u64, u64, bool, bool) {
 // 22. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// 23. Governance: migrate PSM to a new VaultEngine contract (ACT_HASH; keeps xUSD asset immutable)
+pub fn gov_set_vault_engine(vault: Hash) -> u64 {
+    only_gov()
+    require(vault != Hash::zero(), "badvault")
+    require(vault != get_contract_hash(), "selfvault")
+    require(Contract::new(vault).is_some(), "novault")
+    Storage::new().store(VAULT_KEY, vault)
+    fire_rpc_event(EV_VAULT_SET, [vault.to_hex()])
+    return 0
+}
+
+// 24. Governance: migrate to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
 }

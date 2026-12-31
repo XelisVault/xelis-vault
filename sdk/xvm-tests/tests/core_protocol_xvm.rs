@@ -1045,3 +1045,252 @@ async fn privacy_mixer_asset_xusd_lifecycle() -> anyhow::Result<()> {
     println!("  OK   PrivacyMixerAsset v1.0.0: write-once xUSD init, deposits, guards, pause & emode verified!");
     Ok(())
 }
+
+#[tokio::test]
+async fn governed_migration_and_xusd_ownership_handoff() -> anyhow::Result<()> {
+    let deployer = addr(&KeyPair::new());
+    let alice = addr(&KeyPair::new());
+    let h_vlt = Hash::new([0x11; 32]);
+    let h_orc = Hash::new([0x22; 32]);
+    let h_ve_a = Hash::new([0x33; 32]);
+    let h_ve_b = Hash::new([0x34; 32]);
+    let h_fr = Hash::new([0x44; 32]);
+    let h_psm = Hash::new([0x55; 32]);
+    let h_gov_a = Hash::new([0x66; 32]);
+    let h_gov_b = Hash::new([0x67; 32]);
+    let h_dai = Hash::new([0xd1; 32]);
+
+    let mut storage = JsonStorage {
+        mainnet: false,
+        topoheight: 99,
+        ..Default::default()
+    };
+    storage.assets.insert(
+        XELIS_ASSET,
+        AssetState {
+            data: AssetData::new(8, "XELIS".into(), "XELIS".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 1_000_000 * ONE,
+        },
+    );
+    storage.assets.insert(
+        h_dai.clone(),
+        AssetState {
+            data: AssetData::new(8, "Mock DAI".into(), "DAI".into(), MaxSupplyMode::None, AssetOwner::None),
+            circulating_supply: 100_000 * ONE,
+        },
+    );
+    for a in [&deployer, &alice] {
+        storage.accounts.insert(
+            a.to_string(),
+            AccountState {
+                nonce: 0,
+                balances: [
+                    (XELIS_ASSET, AccountBalance::Amount(1_000 * ONE)),
+                    (h_dai.clone(), AccountBalance::Amount(10_000 * ONE)),
+                ].into(),
+            },
+        );
+    }
+    for (h, bal) in [
+        (&h_vlt, 5 * ONE), (&h_orc, 2 * ONE), (&h_ve_a, 5 * ONE), (&h_ve_b, 5 * ONE),
+        (&h_fr, 2 * ONE), (&h_psm, 5 * ONE), (&h_gov_a, 2 * ONE), (&h_gov_b, 2 * ONE),
+    ] {
+        storage.contracts.insert(h.clone(), ContractState {
+            balances: [(XELIS_ASSET, bal)].into(),
+            ..Default::default()
+        });
+    }
+
+    let make_contracts = || vec![
+        PlaybookContract { contract: h_vlt.clone(), module: compile_file("contracts/token/VLTAsset.slx") },
+        PlaybookContract { contract: h_orc.clone(), module: compile_file("contracts/oracle/StakedOracle.slx") },
+        PlaybookContract { contract: h_ve_a.clone(), module: compile_file("contracts/vault/VaultEngine.slx") },
+        PlaybookContract { contract: h_ve_b.clone(), module: compile_file("contracts/vault/VaultEngine.slx") },
+        PlaybookContract { contract: h_fr.clone(), module: compile_file("contracts/revenue/FeeRouter.slx") },
+        PlaybookContract { contract: h_psm.clone(), module: compile_file("contracts/psm/PegStabilityModule.slx") },
+        PlaybookContract { contract: h_gov_a.clone(), module: compile_file("contracts/governance/Governance.slx") },
+        PlaybookContract { contract: h_gov_b.clone(), module: compile_file("contracts/governance/Governance.slx") },
+    ];
+
+    let propose_hash = |gov: &Hash, target: &Hash, chunk: u16, h0: &Hash, desc: &str| {
+        call_entry(gov, 21, &alice, vec![
+            ov_hash(target), ov_u16(chunk), ov_u8(4), // ACT_HASH
+            ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
+            ov_hash(h0), ov_addr(&deployer), ov_bool(false), ov_str(""),
+            ov_u64(17_280), ov_str(desc),
+        ], vec![])
+    };
+    let propose_bool = |gov: &Hash, target: &Hash, chunk: u16, b0: bool, desc: &str| {
+        call_entry(gov, 21, &alice, vec![
+            ov_hash(target), ov_u16(chunk), ov_u8(1), // ACT_BOOL
+            ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
+            ov_hash(&Hash::zero()), ov_addr(&deployer), ov_bool(b0), ov_str(""),
+            ov_u64(17_280), ov_str(desc),
+        ], vec![])
+    };
+    let propose_hash_u64 = |gov: &Hash, target: &Hash, chunk: u16, h0: &Hash, u0: u64, desc: &str| {
+        call_entry(gov, 21, &alice, vec![
+            ov_hash(target), ov_u16(chunk), ov_u8(5), // ACT_HASH_U64
+            ov_u64(u0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0), ov_u64(0),
+            ov_hash(h0), ov_addr(&deployer), ov_bool(false), ov_str(""),
+            ov_u64(17_280), ov_str(desc),
+        ], vec![])
+    };
+
+    // Block 100: Deploy, wire, lock governance to Gov_A, mint 500 xUSD via PSM
+    let pb0 = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![PlaybookBlock {
+            topoheight: 100,
+            height: None,
+            timestamp: None,
+            calls: vec![
+                call_hook(&h_vlt, &deployer),
+                call_hook(&h_orc, &deployer),
+                call_hook(&h_ve_a, &deployer),
+                call_hook(&h_ve_b, &deployer),
+                call_hook(&h_fr, &deployer),
+                call_hook(&h_psm, &deployer),
+                call_hook(&h_gov_a, &deployer),
+                call_hook(&h_gov_b, &deployer),
+                call_entry(&h_vlt, 6, &deployer, vec![ov_u64(10)], vec![(XELIS_ASSET, ONE)]),
+                call_entry(&h_vlt, 11, &deployer, vec![ov_addr(&alice), ov_u64(200_000 * ONE)], vec![]),
+                call_entry(&h_ve_a, 30, &deployer, vec![ov_u64(42)], vec![(XELIS_ASSET, ONE)]),
+            ],
+        }],
+    };
+    let out0 = pb0.execute(storage).await?;
+    for i in 0..11 {
+        assert_ok(&out0.report, 100, i, &format!("mig setup #{i}"));
+    }
+    let vlt_asset = get_hash(&out0.storage, &h_vlt, "vlt");
+    let xusd = get_hash(&out0.storage, &h_ve_a, "xua");
+
+    // Block 110: Wire everything to Gov_A, lock, mint 500 xUSD via PSM, stake VLT & queue proposals
+    let mut c110 = vec![
+        call_entry(&h_gov_a, 32, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&xusd)], vec![]),
+        call_entry(&h_gov_b, 32, &deployer, vec![ov_hash(&vlt_asset), ov_hash(&xusd)], vec![]),
+        call_entry(&h_vlt, 7, &deployer, vec![ov_hash(&h_gov_a)], vec![]),
+        call_entry(&h_orc, 30, &deployer, vec![ov_hash(&h_gov_a)], vec![]),
+        call_entry(&h_ve_a, 33, &deployer, vec![ov_hash(&h_gov_a)], vec![]),
+        call_entry(&h_ve_a, 68, &deployer, vec![ov_hash(&h_psm), ov_u64(1_500 * ONE)], vec![]),
+        call_entry(&h_fr, 15, &deployer, vec![ov_hash(&h_gov_a)], vec![]),
+        call_entry(&h_psm, 7, &deployer, vec![ov_hash(&h_ve_a), ov_hash(&xusd)], vec![]),
+        call_entry(&h_psm, 8, &deployer, vec![ov_hash(&h_fr)], vec![]),
+        call_entry(&h_psm, 9, &deployer, vec![ov_hash(&h_gov_a)], vec![]),
+        call_entry(&h_psm, 10, &deployer, vec![ov_hash(&h_dai), ov_u64(2_000 * ONE), ov_bool(true)], vec![]),
+        // Lock Gov_A on all 5 contracts (keep VE_B unlocked for adopt_xusd bootstrap)
+        call_entry(&h_vlt, 8, &deployer, vec![], vec![]),
+        call_entry(&h_orc, 31, &deployer, vec![], vec![]),
+        call_entry(&h_ve_a, 34, &deployer, vec![], vec![]),
+        call_entry(&h_fr, 16, &deployer, vec![], vec![]),
+        call_entry(&h_psm, 12, &deployer, vec![], vec![]),
+        // Alice swaps 500 DAI -> 499.50 xUSD via VE_A
+        call_entry(&h_psm, 13, &alice, vec![ov_hash(&h_dai)], vec![(h_dai.clone(), 500 * ONE)]),
+        // Alice stakes 100k VLT on Gov_A and 100k VLT on Gov_B
+        call_entry(&h_gov_a, 16, &alice, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 100_000 * ONE)]),
+        call_entry(&h_gov_b, 16, &alice, vec![ov_u64(120_960)], vec![(vlt_asset.clone(), 100_000 * ONE)]),
+        // Gov_A proposals 0..11
+        propose_hash(&h_gov_a, &h_ve_a, 74, &h_ve_b, "0: transfer xUSD too early (notpaused)"),
+        propose_bool(&h_gov_a, &h_ve_a, 53, true, "1: pause borrows on VE_A"),
+        propose_hash(&h_gov_a, &h_ve_a, 74, &h_ve_b, "2: transfer xUSD too early (psmactive)"),
+        propose_hash_u64(&h_gov_a, &h_ve_a, 69, &h_psm, 0, "3: zero PSM ceiling on VE_A"),
+        propose_hash(&h_gov_a, &h_ve_a, 74, &h_ve_b, "4: transfer xUSD ownership to VE_B"),
+        propose_hash(&h_gov_a, &h_vlt, 20, &h_gov_b, "5: migrate VLTAsset gov"),
+        propose_hash(&h_gov_a, &h_orc, 51, &h_gov_b, "6: migrate StakedOracle gov"),
+        propose_hash(&h_gov_a, &h_fr, 29, &h_gov_b, "7: migrate FeeRouter gov"),
+        propose_hash(&h_gov_a, &h_psm, 24, &h_gov_b, "8: migrate PSM gov"),
+        propose_hash(&h_gov_a, &h_psm, 23, &h_ve_b, "9: migrate PSM vault_engine to VE_B"),
+        propose_bool(&h_gov_a, &h_psm, 18, true, "10: stale Gov_A pause PSM (must fail)"),
+        propose_hash(&h_gov_a, &h_ve_a, 73, &h_gov_b, "11: migrate VE_A gov"),
+        // Gov_B proposal 0 (will succeed after PSM migrates to Gov_B)
+        propose_bool(&h_gov_b, &h_psm, 18, true, "0: Gov_B pause PSM"),
+    ];
+    for pid in 0..=11u64 {
+        c110.push(call_entry(&h_gov_a, 22, &alice, vec![ov_u64(pid), ov_bool(true)], vec![]));
+    }
+    c110.push(call_entry(&h_gov_b, 22, &alice, vec![ov_u64(0), ov_bool(true)], vec![]));
+
+    let c110_len = c110.len();
+    let pb1 = Playbook {
+        contracts: make_contracts(),
+        scheduled_executions: false,
+        blocks: vec![
+            PlaybookBlock { topoheight: 110, height: None, timestamp: None, calls: c110 },
+            PlaybookBlock {
+                topoheight: 121_100,
+                height: None,
+                timestamp: None,
+                calls: {
+                    let mut q: Vec<_> = (0..=11u64).map(|pid| call_entry(&h_gov_a, 23, &alice, vec![ov_u64(pid)], vec![])).collect();
+                    q.push(call_entry(&h_gov_b, 23, &alice, vec![ov_u64(0)], vec![]));
+                    q
+                },
+            },
+            PlaybookBlock {
+                topoheight: 138_400,
+                height: None,
+                timestamp: None,
+                calls: vec![
+                    // 0: notpaused guard
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(0)], vec![]),
+                    // 1: pause borrows on VE_A
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(1)], vec![]),
+                    // 2: psmactive guard
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(2)], vec![]),
+                    // 3: zero PSM ceiling on VE_A
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(3)], vec![]),
+                    // 4: transfer xUSD ownership VE_A -> VE_B
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(4)], vec![]),
+                    // 5: VE_B adopts xUSD with carried_psm_minted == 500 xUSD
+                    call_entry(&h_ve_b, 75, &deployer, vec![ov_hash(&xusd), ov_u64(500 * ONE)], vec![]),
+                    // 6..8: VE_B wire PSM + Gov_B + lock
+                    call_entry(&h_ve_b, 68, &deployer, vec![ov_hash(&h_psm), ov_u64(1_500 * ONE)], vec![]),
+                    call_entry(&h_ve_b, 33, &deployer, vec![ov_hash(&h_gov_b)], vec![]),
+                    call_entry(&h_ve_b, 34, &deployer, vec![], vec![]),
+                    // 9..13: Gov_A executes migrations 5, 6, 7, 9 (PSM engine), then 8 (PSM gov last!)
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(5)], vec![]),
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(6)], vec![]),
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(7)], vec![]),
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(9)], vec![]),
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(8)], vec![]),
+                    // 14: User mints 100 DAI -> 99.90 xUSD on SAME PSM -> VE_B mints SAME xUSD!
+                    call_entry(&h_psm, 13, &alice, vec![ov_hash(&h_dai)], vec![(h_dai.clone(), 100 * ONE)]),
+                    // 15: User redeems 200 xUSD -> 199.80 DAI on SAME PSM -> VE_B burns xUSD!
+                    call_entry(&h_psm, 14, &alice, vec![ov_hash(&h_dai)], vec![(xusd.clone(), 200 * ONE)]),
+                    // 16: Old Gov_A can NO LONGER control PSM
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(10)], vec![]),
+                    // 17: New Gov_B CAN control PSM
+                    call_entry(&h_gov_b, 25, &alice, vec![ov_u64(0)], vec![]),
+                    // 18: Migrate VE_A gov to Gov_B too
+                    call_entry(&h_gov_a, 25, &alice, vec![ov_u64(11)], vec![]),
+                ],
+            },
+        ],
+    };
+    let out1 = pb1.execute(out0.storage).await?;
+    for i in 0..c110_len {
+        assert_ok(&out1.report, 110, i, &format!("mig wire #{i}"));
+    }
+    for i in 0..13 {
+        assert_ok(&out1.report, 121_100, i, &format!("mig queue #{i}"));
+    }
+    assert_err(&out1.report, 138_400, 0, "transfer before borrow pause", "notpaused");
+    assert_err(&out1.report, 138_400, 2, "transfer before psm ceiling 0", "psmactive");
+    for i in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18] {
+        assert_ok(&out1.report, 138_400, i, &format!("mig exec #{i}"));
+    }
+    assert_err(&out1.report, 138_400, 16, "stale Gov_A rejected on migrated PSM", "notgov");
+
+    assert_eq!(get_hash(&out1.storage, &h_ve_b, "xua"), xusd);
+    assert_eq!(get_u64(&out1.storage, &h_ve_b, "pmm"), 600 * ONE - 199_800_000_00);
+    assert_eq!(get_hash(&out1.storage, &h_vlt, "gov"), h_gov_b);
+    assert_eq!(get_hash(&out1.storage, &h_orc, "gov"), h_gov_b);
+    assert_eq!(get_hash(&out1.storage, &h_fr, "gov"), h_gov_b);
+    assert_eq!(get_hash(&out1.storage, &h_psm, "gov"), h_gov_b);
+    assert_eq!(get_hash(&out1.storage, &h_ve_a, "gov"), h_gov_b);
+    assert_eq!(get_hash(&out1.storage, &h_ve_b, "gov"), h_gov_b);
+    println!("  OK   Governed migration v5.3/v1.1: xUSD ownership handoff, PSM re-pointing & Gov_A->Gov_B verified!");
+    Ok(())
+}

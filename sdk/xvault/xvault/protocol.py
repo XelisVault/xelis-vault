@@ -349,6 +349,7 @@ VAULT_ENTRY_IDS = {
     "fund_ops": 51,
     "arm_oracle_listener": 52,
     "set_psm": 68,
+    "adopt_xusd": 75,
 }
 
 PSM_CONTRACT = "PegStabilityModule"

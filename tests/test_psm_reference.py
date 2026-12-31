@@ -159,8 +159,8 @@ def test_psm_ungated_exit_and_shutdown_isolation() -> None:
 
 
 def test_psm_contract_guards_and_governance_shapes() -> None:
-    assert 'const VERSION: string = "PegStabilityModule v1.0.0"' in PSM_SRC
-    assert 'const VERSION: string = "VaultEngine v5.2.0"' in VAULT_SRC
+    assert 'const VERSION: string = "PegStabilityModule v1.1.0"' in PSM_SRC
+    assert 'const VERSION: string = "VaultEngine v5.3.0"' in VAULT_SRC
     assert "only_psm()" in VAULT_SRC
     assert "psm_sup" in VAULT_SRC and "live_sup - psm_sup" in VAULT_SRC
     assert "claim_dep" in VAULT_SRC and "refund" in VAULT_SRC
@@ -177,3 +177,41 @@ def test_psm_contract_guards_and_governance_shapes() -> None:
     # Existing Governance v3.1 ACT_* shapes cover all new gov_* calls
     for const in ("ACT_HASH_U64", "ACT_HASH_U64_BOOL", "ACT_TWO_U64", "ACT_BOOL", "ACT_HASH"):
         assert f"const {const}: u8" in GOV_SRC
+
+
+def test_governed_migration_guards() -> None:
+    for rel in (
+        "contracts/token/VLTAsset.slx",
+        "contracts/oracle/StakedOracle.slx",
+        "contracts/vault/VaultEngine.slx",
+        "contracts/revenue/FeeRouter.slx",
+        "contracts/psm/PegStabilityModule.slx",
+    ):
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert "pub fn gov_set_governance(new_gov: Hash) -> u64" in src, rel
+        fn_body = src.split("pub fn gov_set_governance(new_gov: Hash) -> u64", 1)[1]
+        for token in ("only_gov()", '"badgov"', '"selfgov"', "Contract::new(new_gov).is_some()", '"nogov"'):
+            assert token in fn_body, f"{rel} missing {token}"
+
+    assert "pub fn gov_set_vault_engine(vault: Hash) -> u64" in PSM_SRC
+    psm_ve = PSM_SRC.split("pub fn gov_set_vault_engine(vault: Hash) -> u64", 1)[1]
+    for token in ("only_gov()", '"badvault"', '"selfvault"', "Contract::new(vault).is_some()", '"novault"'):
+        assert token in psm_ve, token
+
+    assert "pub fn gov_transfer_xusd_ownership(new_engine: Hash) -> u64" in VAULT_SRC
+    tx_body = VAULT_SRC.split("pub fn gov_transfer_xusd_ownership(new_engine: Hash) -> u64", 1)[1]
+    for token in (
+        "only_gov()", "enter_guard()", "exit_guard()", '"badeng"', '"selfeng"',
+        "Contract::new(new_engine).is_some()", '"noeng"', '"notpaused"', '"psmactive"',
+        ".transfer_ownership(new_engine)", '"txownfail"',
+    ):
+        assert token in tx_body, token
+
+    assert "entry adopt_xusd(xusd: Hash, carried_psm_minted: u64) -> u64" in VAULT_SRC
+    ad_body = VAULT_SRC.split("entry adopt_xusd(xusd: Hash, carried_psm_minted: u64) -> u64", 1)[1]
+    for token in (
+        "only_bootstrap()", '"exists"', '"badxusd"', "asset.get_owner()",
+        '"notowner"', "asset.is_mintable()", '"notmint"', "asset.get_supply()", '"badpsm"',
+    ):
+        assert token in ad_body, token
+

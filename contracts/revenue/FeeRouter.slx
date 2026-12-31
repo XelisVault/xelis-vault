@@ -30,10 +30,10 @@
 //    18  gov_spend_treasury    19  gov_deploy_buffer     20  gov_burn_vlt
 //    21  gov_set_targets       22  gov_set_vault_engine  23  gov_set_auto_dist
 //    24  get_ops_status        25  get_pots              26  get_splits
-//    27  get_targets           28  get_version
+//    27  get_targets           28  get_version           29  gov_set_governance
 // ============================================================================
 
-const VERSION: string = "FeeRouter v1.1.0"
+const VERSION: string = "FeeRouter v1.2.0"
 const BPS_SCALE: u128 = 10000u128
 
 const DEFAULT_STAKERS_BPS: u64 = 4500
@@ -582,4 +582,15 @@ pub fn get_targets() -> (string, string, string, string, bool) {
 // 18. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// 29. Governance-only migration to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
 }

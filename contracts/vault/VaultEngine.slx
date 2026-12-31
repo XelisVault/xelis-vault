@@ -55,10 +55,11 @@
 //    63  get_stats                  64  get_config                 65  get_version
 //    66  get_ops_status             67  only_psm                   68  set_psm
 //    69  gov_set_psm                70  psm_mint                   71  psm_burn
-//    72  get_psm_status
+//    72  get_psm_status             73  gov_set_governance         74  gov_transfer_xusd_ownership
+//    75  adopt_xusd
 // ============================================================================
 
-const VERSION: string = "VaultEngine v5.2.0"
+const VERSION: string = "VaultEngine v5.3.0"
 
 const PRICE_DECIMALS: u128 = 100000000u128
 const FEE_SCALE: u128 = 1000000000000u128
@@ -173,6 +174,7 @@ const PSM_MINTED_KEY: string = "pmm"
 const EV_PSM_SET: u64 = 19
 const EV_PSM_MINT: u64 = 20
 const EV_PSM_BURN: u64 = 21
+const EV_XUSD_OWNERSHIP_TRANSFERRED: u64 = 22
 
 // 0. Constructor
 hook constructor() -> u64 {
@@ -1924,4 +1926,68 @@ pub fn get_psm_status() -> (string, u64, u64) {
         s.load(PSM_MINTED_KEY).unwrap_or(0),
         s.load(PSM_CEILING_KEY).unwrap_or(0)
     )
+}
+
+// 73. Governance: migrate to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
+}
+
+// 74. Governance: hand off native xUSD mint ownership to a successor VaultEngine (ACT_HASH)
+//     Requires borrowing paused or shutdown AND PSM ceiling == 0 so no concurrent mints occur.
+//     Keeps XUSD_ASSET_KEY stored so existing vaults can still repay/settle cleanly.
+pub fn gov_transfer_xusd_ownership(new_engine: Hash) -> u64 {
+    only_gov()
+    enter_guard()
+    let s: Storage = Storage::new()
+    require(new_engine != Hash::zero(), "badeng")
+    require(new_engine != get_contract_hash(), "selfeng")
+    require(Contract::new(new_engine).is_some(), "noeng")
+    let bpz: bool = s.load(BORROW_PAUSED_KEY).unwrap_or(false)
+    let shd: bool = s.load(SHUTDOWN_KEY).unwrap_or(false)
+    require(bpz || shd, "notpaused")
+    require(s.load(PSM_CEILING_KEY).unwrap_or(0) == 0, "psmactive")
+
+    let xusd_opt: optional<Hash> = s.load(XUSD_ASSET_KEY)
+    require(xusd_opt.is_some(), "noxusd")
+    let xusd_hash: Hash = xusd_opt.expect("guarded")
+    let asset_opt: optional<Asset> = Asset::get_by_hash(xusd_hash)
+    require(asset_opt.is_some(), "noxusd")
+    let ok: bool = asset_opt.expect("guarded").transfer_ownership(new_engine)
+    require(ok, "txownfail")
+
+    fire_rpc_event(EV_XUSD_OWNERSHIP_TRANSFERRED, [xusd_hash.to_hex(), new_engine.to_hex()])
+    emit_event(EV_XUSD_OWNERSHIP_TRANSFERRED, [xusd_hash, new_engine])
+    exit_guard()
+    return 0
+}
+
+// 75. Bootstrap: adopt an already-existing xUSD asset whose ownership was transferred here
+//     `carried_psm_minted` carries over any existing PSM-backed supply so Global Settlement
+//     isolation (`sh_supply = live_sup - psm_sup`) and `psm_burn` remain exact across upgrades.
+entry adopt_xusd(xusd: Hash, carried_psm_minted: u64) -> u64 {
+    only_bootstrap()
+    let s: Storage = Storage::new()
+    require(s.load(XUSD_ASSET_KEY).is_none(), "exists")
+    require(xusd != Hash::zero(), "badxusd")
+    require(xusd != get_xelis_asset(), "badxusd")
+
+    let asset_opt: optional<Asset> = Asset::get_by_hash(xusd)
+    require(asset_opt.is_some(), "noxusd")
+    let asset: Asset = asset_opt.expect("guarded")
+    let owner_opt: optional<Hash> = asset.get_owner()
+    require(owner_opt.is_some() && owner_opt.expect("guarded") == get_contract_hash(), "notowner")
+    require(asset.is_mintable(), "notmint")
+    require(carried_psm_minted <= asset.get_supply(), "badpsm")
+
+    s.store(XUSD_ASSET_KEY, xusd)
+    s.store(PSM_MINTED_KEY, carried_psm_minted)
+    fire_rpc_event(EV_XUSD_INIT, [xusd.to_hex()])
+    return 0
 }

@@ -1,6 +1,6 @@
 # VLTAsset v1
 
-> `contracts/token/VLTAsset.slx` · v1.0.0 · Internally audited, machine-checked in CI, no external audit yet.
+> `contracts/token/VLTAsset.slx` · v1.2.0 · Internally audited, machine-checked in CI, no external audit yet.
 
 Native fixed-supply `VLT` token issuer, immutable genesis distributor, and
 cliff/linear vesting vault for XELIS `ContractVersion::V1` (mainnet `v1.25.0`
@@ -12,10 +12,10 @@ and testnet `v1.26.0`).
 - **Sealed genesis distribution**: `create_vesting`, `release_genesis_contract`, and `release_genesis_address` are strictly bootstrap-only and permanently disabled once `finalize_genesis()` executes (`allocated == TOTAL_SUPPLY`).
 - **Cliff & linear vesting**: beneficiaries pull vested tokens via `claim_vested(vid)` (`MAX_VESTING_TOPOS = 31_536_000`).
 - **Fair revocation**: `gov_revoke_vesting(treasury_contract, vid)` halts future accrual only; already-vested tokens remain claimable by the beneficiary, while unvested tokens route to the treasury contract or burn.
-- **Governance auth lock**: once `lock_governance()` executes, `gov_revoke_vesting` strictly requires `get_contract_caller() == GOV_KEY`.
+- **Governance auth lock & migration**: once `lock_governance()` executes, `gov_revoke_vesting` and `gov_set_governance` strictly require `get_contract_caller() == GOV_KEY`. Governance can migrate `GOV_KEY` to a successor `Governance` contract via timelocked proposal (`ACT_HASH`).
 - **XVM rules**: all `entry` functions return `0` (`R12`) and emit `fire_rpc_event`.
 
-## Chunk Table (`0..19`, CI-checked)
+## Chunk Table (`0..20`, CI-checked)
 
 | ID | Name | Kind |
 |---:|---|---|
@@ -31,3 +31,4 @@ and testnet `v1.26.0`).
 | 13 | `claim_vested(vid)` | entry |
 | 14 | `gov_revoke_vesting(treasury_contract, vid)` | pub fn (gov-locked) |
 | 15–19 | `get_vlt_asset`, `get_vesting`, `get_claimable`, `get_stats`, `get_version` | read-only views |
+| 20 | `gov_set_governance(new_gov)` | pub fn (gov-locked, `ACT_HASH`) |

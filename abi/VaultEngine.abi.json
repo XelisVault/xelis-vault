@@ -239,6 +239,22 @@
         }
       ],
       "type": "entry"
+    },
+    {
+      "entry_id": 75,
+      "name": "adopt_xusd",
+      "outputs": "u64",
+      "params": [
+        {
+          "name": "xusd",
+          "type": "Hash"
+        },
+        {
+          "name": "carried_psm_minted",
+          "type": "u64"
+        }
+      ],
+      "type": "entry"
     }
   ],
   "internal_types": [],

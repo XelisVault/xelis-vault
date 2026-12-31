@@ -24,10 +24,10 @@
 //    9   create_vesting            10  release_genesis_contract  11  release_genesis_address
 //    12  finalize_genesis          13  claim_vested              14  gov_revoke_vesting
 //    15  get_vlt_asset             16  get_vesting               17  get_claimable
-//    18  get_stats                 19  get_version
+//    18  get_stats                 19  get_version               20  gov_set_governance
 // ============================================================================
 
-const VERSION: string = "VLTAsset v1.1.0"
+const VERSION: string = "VLTAsset v1.2.0"
 
 const TOTAL_SUPPLY: u64 = 1000000000000000
 const MAX_VESTING_TOPOS: u64 = 31536000
@@ -408,4 +408,15 @@ pub fn get_stats() -> (u64, u64, u64, u64, bool, bool) {
 // 19. Version
 pub fn get_version() -> string {
     return VERSION
+}
+
+// 20. Governance-only migration to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
 }

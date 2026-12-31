@@ -53,9 +53,10 @@
 //    42  gov_set_stake_asset       43  get_price                 44  get_twap
 //    45  get_feed_info             46  get_provider_info         47  get_config
 //    48  get_version               49  get_commitment_hash       50  get_scheduled_info
+//    51  gov_set_governance
 // ============================================================================
 
-const VERSION: string = "StakedOracle v3.1.0"
+const VERSION: string = "StakedOracle v3.2.0"
 
 const MAX_PROVIDERS: u64 = 32
 const MAX_FEEDS: u64 = 32
@@ -1183,4 +1184,15 @@ pub fn get_scheduled_info(feed_id: u64) -> (string, u64, u64, bool) {
         s.load(SCHED_GAS_PREFIX + fk).unwrap_or(0),
         s.load(COMMIT_MODE_KEY).unwrap_or(false)
     )
+}
+
+// 51. Governance-only migration to a new Governance contract (ACT_HASH)
+pub fn gov_set_governance(new_gov: Hash) -> u64 {
+    only_gov()
+    require(new_gov != Hash::zero(), "badgov")
+    require(new_gov != get_contract_hash(), "selfgov")
+    require(Contract::new(new_gov).is_some(), "nogov")
+    Storage::new().store(GOV_KEY, new_gov)
+    fire_rpc_event(EV_GOV_SET, [new_gov.to_hex()])
+    return 0
 }
